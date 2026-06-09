@@ -1,6 +1,6 @@
 # PITHOS
 
-A port of Anthropic's Mythos harness for Pi.
+A port of Anthropic's Mythos reference harness for Pi.
 
 PITHOS runs a static security review against a local or GitHub repository:
 
