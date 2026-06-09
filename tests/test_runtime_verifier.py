@@ -1,0 +1,293 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+"""Unit coverage for general repo runtime verification."""
+
+import json
+
+from pithos.runtime_profile import load_runtime_profile
+from pithos.runtime_verifier import run_verify_repo
+
+
+def test_runtime_profile_infers_next_supabase(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "package.json").write_text('{"scripts":{"dev":"next dev"}}\n')
+    (repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (repo / "next.config.mjs").write_text("export default {};\n")
+    (repo / "supabase" / "migrations").mkdir(parents=True)
+
+    profile = load_runtime_profile(repo)
+
+    assert profile.inferred is True
+    assert "nextjs" in profile.stack
+    assert profile.database["type"] == "supabase"
+    assert profile.database["migrations"] == "supabase/migrations"
+    assert profile.start_command.startswith("pnpm dev")
+
+
+def test_verify_repo_confirms_landing_style_sql_findings(tmp_path):
+    repo = tmp_path / "landing"
+    migrations = repo / "supabase" / "migrations"
+    migrations.mkdir(parents=True)
+    (repo / "package.json").write_text("{}\n")
+    (repo / "next.config.mjs").write_text("export default {};\n")
+    (migrations / "001_organizations.sql").write_text(
+        """
+CREATE TABLE organizations (id uuid primary key, name text);
+CREATE TABLE organization_members (organization_id uuid, user_id uuid, role text);
+ALTER TABLE organizations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE organization_members ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "Allow member creation during org setup"
+  ON organization_members FOR INSERT
+  TO authenticated, anon, service_role
+  WITH CHECK (true);
+CREATE POLICY "Users can join via invite"
+  ON organization_members FOR INSERT
+  WITH CHECK (user_id = auth.uid());
+CREATE POLICY "Owners can update organizations"
+  ON organizations FOR UPDATE
+  USING (is_org_owner(id))
+  WITH CHECK (is_org_owner(id));
+""",
+        encoding="utf-8",
+    )
+    (migrations / "007_billing.sql").write_text(
+        """
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT UNIQUE;
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS credit_balance BIGINT DEFAULT 0;
+CREATE POLICY "Owners can update billing settings"
+  ON organizations FOR UPDATE
+  USING (id IN (SELECT organization_id FROM organization_members WHERE user_id = auth.uid() AND role = 'owner'))
+  WITH CHECK (id IN (SELECT organization_id FROM organization_members WHERE user_id = auth.uid() AND role = 'owner'));
+""",
+        encoding="utf-8",
+    )
+
+    results = tmp_path / "results" / "repos" / "landing" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(
+        json.dumps({"repo": {"path": str(repo)}}),
+        encoding="utf-8",
+    )
+    (results / "VULN-FINDINGS.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "F001",
+                    "title": "Organization membership RLS allows arbitrary tenant joins and owner-role insertion",
+                    "category": "authorization-bypass / tenant-isolation",
+                    "files": ["supabase/migrations/001_organizations.sql"],
+                    "evidence": ["organization_members insert policy"],
+                },
+                {
+                    "id": "F002",
+                    "title": "Organization owners can directly modify billing credit balance through broad organizations UPDATE policy",
+                    "category": "payment/billing trust mistake",
+                    "files": ["supabase/migrations/007_billing.sql"],
+                    "evidence": ["credit_balance update"],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (results / "TRIAGE.json").write_text(
+        json.dumps(
+            {
+                "findings": [
+                    {
+                        "id": "F001",
+                        "title": "Organization membership RLS allows arbitrary tenant joins and owner-role insertion",
+                        "verdict": "confirmed",
+                    },
+                    {
+                        "id": "F002",
+                        "title": "Organization owners can directly modify billing credit balance through broad organizations UPDATE policy",
+                        "verdict": "confirmed",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = run_verify_repo(triage_path=results, finding_ids=["F001", "F002"])
+
+    assert result.status == "runtime_findings_confirmed"
+    assert [v.status for v in result.verdicts] == ["confirmed_runtime", "confirmed_runtime"]
+    assert (results / "runtime" / "runtime-summary.json").exists()
+    assert (results / "runtime" / "F001" / "combined-migrations.sql").exists()
+    assert (
+        json.loads((results / "runtime" / "F002" / "verdict.json").read_text())["confidence"]
+        == "high"
+    )
+
+
+def test_verify_repo_reports_static_only_when_app_execution_disabled(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "package.json").write_text("{}\n")
+    results = tmp_path / "results" / "app" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    (results / "VULN-FINDINGS.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "F001",
+                    "title": "HTTP route authorization bypass",
+                    "category": "authorization bypass",
+                    "files": ["src/server.ts"],
+                }
+            ]
+        )
+    )
+    (results / "TRIAGE.json").write_text(
+        json.dumps({"findings": [{"id": "F001", "title": "HTTP route authorization bypass"}]})
+    )
+
+    result = run_verify_repo(triage_path=results)
+    summary = json.loads((results / "runtime" / "runtime-summary.json").read_text())
+
+    assert result.status == "completed_static_only"
+    assert summary["status"] == "completed_static_only"
+    assert summary["counts"]["blocked"] == 1
+
+
+def test_verify_repo_confirms_polar_style_source_oracles(tmp_path):
+    repo = tmp_path / "polar"
+    (repo / "server/polar/oauth2/grants").mkdir(parents=True)
+    (repo / "server/polar/authz").mkdir(parents=True)
+    (repo / "server/polar/auth").mkdir(parents=True)
+    (repo / "server/polar/account").mkdir(parents=True)
+    (repo / "server/polar/payout_account").mkdir(parents=True)
+    (repo / "server/polar/webhook").mkdir(parents=True)
+    (repo / "server/polar/worker").mkdir(parents=True)
+    (repo / "server/polar/event").mkdir(parents=True)
+    (repo / "server/polar/models").mkdir(parents=True)
+    (repo / "lambda/image-resizer").mkdir(parents=True)
+    (repo / "package.json").write_text("{}\n")
+
+    oauth_lookup = """
+def _get_organization_admin(self, organization_id, user):
+    statement = (
+        select(Organization)
+        .join(
+            UserOrganization,
+            onclause=and_(
+                UserOrganization.user_id == user.id,
+                UserOrganization.is_deleted.is_(False),
+            ),
+        )
+        .where(Organization.id == organization_id)
+    )
+"""
+    (repo / "server/polar/oauth2/grants/authorization_code.py").write_text(oauth_lookup)
+    (repo / "server/polar/oauth2/grants/web.py").write_text(oauth_lookup)
+    (repo / "server/polar/auth/dependencies.py").write_text(
+        "if auth_subject.scopes & self.required_scopes:\n    return auth_subject\n"
+    )
+    (repo / "server/polar/authz/dependencies.py").write_text(
+        """
+def AccountPolicyGuard():
+    required_scopes={Scope.transactions_read, Scope.transactions_write, Scope.payouts_read, Scope.payouts_write}
+AuthorizeAccountWrite = Depends(AccountPolicyGuard(finance_policy.can_manage))
+def PayoutAccountPolicyGuard():
+    required_scopes={Scope.payouts_read, Scope.payouts_write}
+AuthorizePayoutAccountWrite = Depends(PayoutAccountPolicyGuard())
+"""
+    )
+    (repo / "server/polar/account/endpoints.py").write_text("@router.patch('/accounts/{id}')\n")
+    (repo / "server/polar/payout_account/endpoints.py").write_text(
+        "@router.delete('/payout-accounts/{id}')\n"
+    )
+    (repo / "server/polar/webhook/schemas.py").write_text(
+        """
+def is_blocked_webhook_host(host):
+    try:
+        return not ipaddress.ip_address(host).is_global
+    except ValueError:
+        return False
+class WebhookEndpointCreate:
+    def validate_not_localhost(self): return is_blocked_webhook_host('x')
+"""
+    )
+    (repo / "server/polar/webhook/tasks.py").write_text(
+        "response = await client.post(\n                event.webhook_endpoint.url,\n                timeout=10.0,\n            )\n"
+    )
+    (repo / "server/polar/worker/_httpx.py").write_text("_httpx = httpx.AsyncClient()\n")
+    (repo / "server/polar/event/service.py").write_text(
+        """
+allowed_organizations = await get_accessible_org_ids(session, auth_subject, permission=OrganizationPermission.events_ingest)
+validate_customer_id(index, event_create.customer_id)
+validate_member_id(index, event_create.member_id)
+Customer.organization_id.in_(
+    select(UserOrganization.organization_id)
+)
+Member.organization_id.in_(
+    select(UserOrganization.organization_id)
+)
+event_dict["organization_id"] = organization_id
+"""
+    )
+    (repo / "server/polar/models/event.py").write_text("class Event: pass\n")
+    (repo / "lambda/image-resizer/handler.py").write_text(
+        """
+response = s3.get_object(Bucket=bucket, Key=original_key)
+original_bytes = response["Body"].read()
+img = Image.open(io.BytesIO(image_bytes))
+if orig_w * orig_h > 25_000_000:
+    return None
+"""
+    )
+
+    results = tmp_path / "results" / "repos" / "polar" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    findings = [
+        {
+            "id": "F001",
+            "title": "OAuth organization-subject validation allows tokens for unrelated organizations",
+            "category": "authorization bypass / tenant isolation",
+            "files": ["server/polar/oauth2/grants/authorization_code.py"],
+        },
+        {
+            "id": "F002",
+            "title": "Read-scoped tokens can perform account and payout-account mutations",
+            "category": "authorization bypass / scope enforcement",
+            "files": ["server/polar/authz/dependencies.py"],
+        },
+        {
+            "id": "F003",
+            "title": "Customer-controlled outbound webhook URLs are vulnerable to DNS-rebinding SSRF",
+            "category": "SSRF / outbound webhooks",
+            "files": ["server/polar/webhook/schemas.py"],
+        },
+        {
+            "id": "F004",
+            "title": "Event ingestion allows cross-organization customer and member attribution",
+            "category": "tenant isolation / data integrity",
+            "files": ["server/polar/event/service.py"],
+        },
+        {
+            "id": "F005",
+            "title": "Image-resizer Lambda performs unbounded S3 reads and image processing on request-controlled images",
+            "category": "denial of service / unsafe media processing",
+            "files": ["lambda/image-resizer/handler.py"],
+        },
+    ]
+    (results / "VULN-FINDINGS.json").write_text(json.dumps(findings))
+    (results / "TRIAGE.json").write_text(
+        json.dumps({"findings": [{**f, "verdict": "confirmed"} for f in findings]})
+    )
+
+    result = run_verify_repo(triage_path=results)
+
+    assert result.status == "runtime_findings_confirmed"
+    assert {v.plugin for v in result.verdicts} == {
+        "oauth_subject",
+        "token_scope",
+        "webhook_ssrf",
+        "event_tenant",
+        "media_processing",
+    }
+    assert [v.status for v in result.verdicts] == ["confirmed_runtime"] * 5
