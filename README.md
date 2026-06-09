@@ -2,13 +2,9 @@
 
 A port of Anthropic's Mythos reference harness for Pi.
 
-PITHOS runs a static security review against a local or GitHub repository:
-
 ```text
 dependency advisories -> threat model -> static scan -> triage -> source-oracle verification
 ```
-
-It does not patch code. It does not start the target app.
 
 ## Install
 
@@ -70,3 +66,4 @@ Artifacts are written under `results/<repo>/<timestamp>/`:
 - Dependency advisories are checked by default through OSV for exact versions PITHOS can identify; use `--no-advisories` to skip this stage.
 - Firecrawl is installed only for `--web` runs and is optional model web context. Advisory lookup does not depend on Firecrawl.
 - Static-only runs report verification as `completed_static_only` when runtime probes are intentionally disabled.
+
