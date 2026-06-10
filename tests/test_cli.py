@@ -55,6 +55,7 @@ def test_run_orchestrates_scan_then_verify(tmp_path, monkeypatch):
         assert kwargs["provider"] == "anthropic"
         assert kwargs["allow_web"] is False
         assert kwargs["collect_advisories"] is True
+        assert kwargs["sandbox_mode"] == "docker"
         return ScanResult()
 
     def fake_verify(**kwargs):
@@ -79,6 +80,57 @@ def test_run_orchestrates_scan_then_verify(tmp_path, monkeypatch):
             "claude-sonnet-4-5",
             "--results-dir",
             str(tmp_path / "results"),
+        ]
+    )
+
+    assert rc == 0
+
+
+def test_run_passes_sandbox_mode(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    triage_dir = tmp_path / "results" / "repo" / "ts"
+    triage_dir.mkdir(parents=True)
+    (triage_dir / "TRIAGE.json").write_text('{"findings":[]}\n')
+
+    class Source:
+        original = str(repo)
+        path = repo
+        cloned = False
+        auth_used = False
+        ref = None
+
+    class ScanResult:
+        status = "completed"
+        findings = []
+        triage = {"findings": []}
+        out_dir = triage_dir
+        errors = []
+        advisory_report = SimpleNamespace(advisories=[], status="completed")
+
+    class VerifyResult:
+        status = "completed_static_only"
+
+    async def fake_scan(**kwargs):
+        assert kwargs["sandbox_mode"] == "local"
+        return ScanResult()
+
+    monkeypatch.setattr(cli, "_resolve_agent_env", lambda provider, pi_config_dir=None: ({}, None))
+    monkeypatch.setattr(cli, "_provider_auth_status", lambda provider, pi_config_dir=None: True)
+    monkeypatch.setattr(cli, "resolve_repo_source", lambda *a, **k: Source())
+    monkeypatch.setattr(cli, "run_repo_static", fake_scan)
+    monkeypatch.setattr(cli, "run_verify_repo", lambda **kwargs: VerifyResult())
+
+    rc = cli.main(
+        [
+            "run",
+            str(repo),
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4-5",
+            "--sandbox-mode",
+            "local",
         ]
     )
 
@@ -174,7 +226,6 @@ def test_run_passes_live_verification_flags(tmp_path, monkeypatch):
         assert kwargs["allow_inferred_runtime"] is True
         assert kwargs["provider"] == "anthropic"
         assert kwargs["model"] == "claude-sonnet-4-5"
-        assert kwargs["max_agent_turns"] == 7
         return VerifyResult()
 
     monkeypatch.setattr(cli, "_resolve_agent_env", lambda provider, pi_config_dir=None: ({}, None))
@@ -199,8 +250,6 @@ def test_run_passes_live_verification_flags(tmp_path, monkeypatch):
             "F001",
             "--finding-id",
             "F002",
-            "--verify-max-turns",
-            "7",
         ]
     )
 

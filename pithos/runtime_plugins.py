@@ -972,7 +972,6 @@ class LiveAgentVerifier:
                     run_agent(
                         _live_agent_prompt(self.profile, finding),
                         container=container,
-                        max_turns=int(agent_cfg.get("max_turns") or 25),
                         provider=provider,
                         model=model,
                         transcript_path=str(transcript),

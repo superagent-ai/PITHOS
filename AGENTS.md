@@ -19,7 +19,8 @@ The CLI entry point is `pithos = "pithos.cli:main"`.
 
 - `pithos/cli.py` defines the public CLI, auth checks, provider selection, and run/doctor commands.
 - `pithos/repo_runner.py` orchestrates static scans, agent votes, triage, and artifact writing.
-- `pithos/agent.py` wraps `pi --mode json` inside the sandbox and persists transcripts.
+- `pithos/exec_backend.py` selects Docker or local static agent execution.
+- `pithos/agent.py` wraps `pi --mode json` and persists transcripts.
 - `pithos/sandbox.py`, `pithos/docker_ops.py`, and `pithos/agent_image.py` manage Docker/gVisor execution.
 - `pithos/repo_source.py` resolves local paths and GitHub URLs, including optional private repo tokens.
 - `pithos/advisories.py` performs deterministic OSV dependency advisory lookup.
@@ -58,6 +59,8 @@ uv run pre-commit install
 - Prefer standard-library code unless a dependency is already justified in `pyproject.toml`.
 - Do not log secrets. Use existing redaction helpers when surfacing errors involving URLs or tokens.
 - Keep target repositories read-only. The target repo is evidence, not a workspace to mutate.
+- Preserve static sandbox-mode semantics: Docker mode mounts the target read-only; local mode trusts
+  an outer disposable environment and runs against a copied workspace.
 - Preserve the distinction between required auth and optional integrations: GitHub tokens and Firecrawl are optional.
 - When changing CLI behavior, update or add focused tests in `tests/test_cli.py`.
 - When changing artifact structure, update tests around runner/verifier behavior and keep filenames stable unless the change is intentional.
@@ -89,6 +92,7 @@ The default provider is `azure-openai-responses`. You can also set provider/mode
 ```bash
 export PITHOS_PROVIDER=openai
 export PITHOS_MODEL=gpt-5.1
+export PITHOS_SANDBOX_MODE=local # optional; docker is the default
 pithos run /path/to/repo
 ```
 
@@ -103,11 +107,13 @@ Useful flags:
 
 - `--no-advisories` skips OSV dependency advisory lookup.
 - `--web` allows Firecrawl web search when `FIRECRAWL_API_KEY` is set.
+- `--sandbox-mode docker|local` selects static agent isolation. Use `local` only in a disposable
+  outer sandbox such as Daytona, ephemeral CI, or a throwaway VM.
 - `--execute-app` enables opt-in live verification in a disposable runtime workspace.
 - `--runtime-profile <path>` points at an explicit `.pithos/runtime.yaml` profile.
 - `--finding-id <id>` limits verification to one or more findings.
 - `--results-dir <dir>` changes artifact output location.
-- `--max-turns`, `--votes`, and `--max-findings` tune scan breadth.
+- `--votes` and `--max-findings` tune scan breadth.
 
 Generate a runtime profile template for a target repo:
 

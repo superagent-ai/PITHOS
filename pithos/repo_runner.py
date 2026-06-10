@@ -23,18 +23,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import agent_image, docker_ops, sandbox
-from .agent import parse_xml_tag, run_agent
+from .agent import parse_xml_tag
 from .advisories import (
     AdvisoryReport,
     advisory_markdown,
     advisory_prompt_summary,
     collect_dependency_advisories,
 )
+from .exec_backend import REPO_MOUNT, ExecutionBackend, create_execution_backend
 
-REPO_MOUNT = "/repo"
 WORKDIR = "/work"
-DEFAULT_REPO_MAX_TURNS = 80
 DEFAULT_REPO_VOTES = 3
 
 
@@ -398,47 +396,28 @@ async def _run_stage(
     pi_config_dir: Path | None,
     container_name: str,
     transcript_path: Path,
-    max_turns: int,
     progress_prefix: str,
     primary_tag: str,
     allow_web: bool = False,
     tools: list[str] | None = None,
+    backend: ExecutionBackend | None = None,
 ) -> tuple[str, str | None]:
-    image = agent_image.ensure_base(with_firecrawl=allow_web)
-    container = docker_ops.run(
-        image,
-        name=container_name,
-        runtime=sandbox.runtime(),
-        network=sandbox.network(),
-        memory="4g",
-        env=sandbox.container_env(agent_env),
-        mounts=[(str(repo_path), REPO_MOUNT), *sandbox.provider_mounts(pi_config_dir)],
+    runner = backend or create_execution_backend("docker")
+    return await runner.run_stage(
+        prompt=prompt,
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        stage_name=container_name,
+        transcript_path=transcript_path,
+        progress_prefix=progress_prefix,
+        primary_tag=primary_tag,
+        system_prompt=_stage_system_prompt(allow_web=allow_web),
+        allow_web=allow_web,
+        tools=tools,
     )
-    try:
-        stage_tools = tools if tools is not None else ["read", "grep", "find", "ls"]
-        if allow_web and tools is None:
-            stage_tools += ["firecrawl_search", "firecrawl_scrape"]
-        result = await run_agent(
-            prompt,
-            container=container,
-            max_turns=max_turns,
-            provider=provider,
-            model=model,
-            transcript_path=str(transcript_path),
-            progress_prefix=progress_prefix,
-            tools=stage_tools,
-            system_prompt=_stage_system_prompt(allow_web=allow_web),
-            enable_extensions=allow_web,
-        )
-        text = result.find_tagged_message(primary_tag)
-        if not parse_xml_tag(text, primary_tag):
-            assistant_text = getattr(result, "assistant_text", "")
-            if assistant_text:
-                text = assistant_text
-        error = result.error
-        return text, error
-    finally:
-        docker_ops.rm(container)
 
 
 async def run_repo_static(
@@ -449,14 +428,15 @@ async def run_repo_static(
     agent_env: dict[str, str],
     results_dir: Path,
     pi_config_dir: Path | None = None,
-    max_turns: int = DEFAULT_REPO_MAX_TURNS,
     votes: int = DEFAULT_REPO_VOTES,
     max_findings: int = 12,
     allow_web: bool = False,
     collect_advisories: bool = True,
+    sandbox_mode: str = "docker",
 ) -> RepoRunResult:
     start = time.time()
     repo_path = repo_path.resolve()
+    backend = create_execution_backend(sandbox_mode)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = results_dir / _safe_repo_name(repo_path) / timestamp
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -475,6 +455,7 @@ async def run_repo_static(
                 "repo": repo_meta,
                 "stack": stack,
                 "provider": provider,
+                "sandbox_mode": sandbox_mode,
                 "web_search": allow_web,
                 "advisories": {
                     "enabled": collect_advisories,
@@ -495,10 +476,10 @@ async def run_repo_static(
         pi_config_dir=pi_config_dir,
         container_name=f"repo_{_safe_repo_name(repo_path)}_threat",
         transcript_path=out_dir / "threat_model_transcript.jsonl",
-        max_turns=max_turns,
         progress_prefix="[repo:threat]",
         primary_tag="threat_model_markdown",
         allow_web=allow_web,
+        backend=backend,
     )
     if err:
         errors.append(f"threat_model: {err}")
@@ -514,10 +495,10 @@ async def run_repo_static(
         pi_config_dir=pi_config_dir,
         container_name=f"repo_{_safe_repo_name(repo_path)}_scan",
         transcript_path=out_dir / "vuln_scan_transcript.jsonl",
-        max_turns=max_turns,
         progress_prefix="[repo:scan]",
         primary_tag="findings_json",
         allow_web=allow_web,
+        backend=backend,
     )
     if err:
         errors.append(f"vuln_scan: {err}")
@@ -536,11 +517,11 @@ async def run_repo_static(
             pi_config_dir=pi_config_dir,
             container_name=f"repo_{_safe_repo_name(repo_path)}_scan_repair",
             transcript_path=out_dir / "vuln_scan_repair_transcript.jsonl",
-            max_turns=min(max_turns, 10),
             progress_prefix="[repo:scan:repair]",
             primary_tag="findings_json",
             allow_web=False,
             tools=[],
+            backend=backend,
         )
         repaired_value, _repaired_source = _extract_json_artifact(repair_text, "findings_json")
         if repaired_value is _MISSING or not isinstance(repaired_value, list):
@@ -566,10 +547,10 @@ async def run_repo_static(
         pi_config_dir=pi_config_dir,
         container_name=f"repo_{_safe_repo_name(repo_path)}_triage",
         transcript_path=out_dir / "triage_transcript.jsonl",
-        max_turns=max_turns,
         progress_prefix="[repo:triage]",
         primary_tag="triage_json",
         allow_web=allow_web,
+        backend=backend,
     )
     if err:
         errors.append(f"triage: {err}")
@@ -592,11 +573,11 @@ async def run_repo_static(
             pi_config_dir=pi_config_dir,
             container_name=f"repo_{_safe_repo_name(repo_path)}_triage_repair",
             transcript_path=out_dir / "triage_repair_transcript.jsonl",
-            max_turns=min(max_turns, 10),
             progress_prefix="[repo:triage:repair]",
             primary_tag="triage_json",
             allow_web=False,
             tools=[],
+            backend=backend,
         )
         repaired_value, _repaired_source = _extract_json_artifact(repair_text, "triage_json")
         if repaired_value is _MISSING or not isinstance(repaired_value, dict):
@@ -621,6 +602,7 @@ async def run_repo_static(
         "provider": provider,
         "model": model,
         "mode": "static",
+        "sandbox_mode": sandbox_mode,
         "patching": False,
         "web_search": allow_web,
         "advisories": {
@@ -674,6 +656,7 @@ def _run_markdown(summary: dict[str, Any]) -> str:
 - Provider: `{summary["provider"]}`
 - Model: `{summary["model"]}`
 - Mode: static source review only
+- Sandbox mode: `{summary["sandbox_mode"]}`
 - Patching: disabled
 - Dependency advisories: {summary["advisories"]["counts"]["advisories"]} (`{summary["advisories"]["status"]}`)
 - Candidate findings: {summary["counts"]["candidate_findings"]}

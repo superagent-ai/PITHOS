@@ -41,26 +41,11 @@ Triage result:
     }
 
 
-def test_run_stage_returns_assistant_text_when_tag_missing(tmp_path, monkeypatch):
-    class FakeResult:
-        error = None
-        result_message = {"type": "max_turns", "turns": 1}
-        assistant_text = '[{"id":"F001","title":"x"}]'
-
-        def find_tagged_message(self, tag):
-            return ""
-
-    async def fake_run_agent(*args, **kwargs):
-        assert kwargs["provider"] == "openai"
-        return FakeResult()
-
-    monkeypatch.setattr(repo_runner.agent_image, "ensure_base", lambda **kwargs: "base:tag")
-    monkeypatch.setattr(repo_runner.docker_ops, "run", lambda *args, **kwargs: "container")
-    monkeypatch.setattr(repo_runner.docker_ops, "rm", lambda container: None)
-    monkeypatch.setattr(repo_runner.sandbox, "runtime", lambda: None)
-    monkeypatch.setattr(repo_runner.sandbox, "network", lambda: "bridge")
-    monkeypatch.setattr(repo_runner.sandbox, "container_env", lambda env: env)
-    monkeypatch.setattr(repo_runner, "run_agent", fake_run_agent)
+def test_run_stage_returns_assistant_text_when_tag_missing(tmp_path):
+    class FakeBackend:
+        async def run_stage(self, **kwargs):
+            assert kwargs["provider"] == "openai"
+            return '[{"id":"F001","title":"x"}]', None
 
     text, error = asyncio.run(
         repo_runner._run_stage(
@@ -72,9 +57,9 @@ def test_run_stage_returns_assistant_text_when_tag_missing(tmp_path, monkeypatch
             pi_config_dir=None,
             container_name="repo_test_scan",
             transcript_path=tmp_path / "t.jsonl",
-            max_turns=1,
             progress_prefix="[repo:scan]",
             primary_tag="findings_json",
+            backend=FakeBackend(),
         )
     )
 
@@ -127,7 +112,6 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
                 "AZURE_OPENAI_BASE_URL": "https://r.openai.azure.com",
             },
             results_dir=tmp_path / "results",
-            max_turns=3,
             votes=2,
             max_findings=4,
         )
@@ -180,7 +164,6 @@ def test_run_repo_static_recovers_json_without_xml_tags(tmp_path, monkeypatch):
             model="gpt-5.5",
             agent_env={},
             results_dir=tmp_path / "results",
-            max_turns=3,
             votes=1,
             max_findings=1,
             collect_advisories=False,
@@ -235,7 +218,6 @@ def test_run_repo_static_repairs_prose_only_scan_and_triage(tmp_path, monkeypatc
             model="gpt-5.5",
             agent_env={},
             results_dir=tmp_path / "results",
-            max_turns=3,
             votes=1,
             max_findings=1,
             collect_advisories=False,
