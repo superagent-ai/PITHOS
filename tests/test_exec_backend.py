@@ -3,9 +3,11 @@
 """Coverage for static execution backends."""
 
 import asyncio
+from io import StringIO
 from pathlib import Path
 
 from pithos import exec_backend
+from pithos.events import EventSink
 
 
 class FakeResult:
@@ -46,6 +48,7 @@ def test_docker_backend_preserves_container_mount_and_tools(tmp_path, monkeypatc
         lambda pi_config_dir: [("/host/auth.json", "/root/.pi/agent/auth.json")],
     )
     monkeypatch.setattr(exec_backend, "run_agent", fake_run_agent)
+    sink = EventSink(StringIO(), run_id="run-1")
 
     text, error = asyncio.run(
         exec_backend.DockerExecutionBackend().run_stage(
@@ -61,6 +64,7 @@ def test_docker_backend_preserves_container_mount_and_tools(tmp_path, monkeypatc
             primary_tag="artifact",
             system_prompt="System",
             allow_web=True,
+            event_sink=sink,
         )
     )
 
@@ -83,6 +87,7 @@ def test_docker_backend_preserves_container_mount_and_tools(tmp_path, monkeypatc
         "firecrawl_search",
         "firecrawl_scrape",
     ]
+    assert calls["agent_kwargs"]["event_sink"] is sink
     assert calls["rm"] == "container"
 
 
@@ -98,6 +103,7 @@ def test_local_backend_invokes_pi_without_docker(tmp_path, monkeypatch):
         return FakeResult("<artifact>local</artifact>")
 
     monkeypatch.setattr(exec_backend, "run_agent_process", fake_run_agent_process)
+    sink = EventSink(StringIO(), run_id="run-1")
 
     text, error = asyncio.run(
         exec_backend.LocalExecutionBackend().run_stage(
@@ -113,6 +119,7 @@ def test_local_backend_invokes_pi_without_docker(tmp_path, monkeypatch):
             primary_tag="artifact",
             system_prompt="Do not modify /repo",
             tools=["read"],
+            event_sink=sink,
         )
     )
 
@@ -126,5 +133,6 @@ def test_local_backend_invokes_pi_without_docker(tmp_path, monkeypatch):
     assert calls["kwargs"]["tools"] == ["read"]
     assert calls["kwargs"]["env"]["OPENAI_API_KEY"] == "key"
     assert calls["kwargs"]["env"]["PI_OFFLINE"] == "1"
+    assert calls["kwargs"]["event_sink"] is sink
     assert Path(calls["kwargs"]["cwd"]).name.startswith("pithos-static-")
     assert calls["kwargs"]["session_dir"].endswith(".pi-sessions")

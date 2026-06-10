@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .events import NULL_EVENT_SINK, EventSinkLike, artifact_data
 from .repo_runner import _safe_repo_name
 from .runtime_artifacts import RuntimeFinding, RuntimeVerdict, write_runtime_json
 from .runtime_plugins import select_plugin
@@ -54,6 +55,7 @@ def run_verify_repo(
     model: str | None = None,
     agent_env: dict[str, str] | None = None,
     pi_config_dir: Path | None = None,
+    event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> RuntimeVerifyResult:
     start = time.time()
     triage_file = _resolve_triage_file(triage_path)
@@ -61,6 +63,16 @@ def run_verify_repo(
     profile = load_runtime_profile(repo, profile_path)
     out_dir = results_dir or triage_file.parent / "runtime"
     out_dir.mkdir(parents=True, exist_ok=True)
+    event_sink.emit(
+        "runtime_verification_started",
+        {
+            "repo": str(repo),
+            "triage_path": str(triage_file),
+            "results_dir": str(out_dir),
+            "execute_app": execute_app,
+        },
+        stage="runtime",
+    )
     preflight = _environment_preflight(
         profile,
         execute_app=execute_app,
@@ -70,7 +82,18 @@ def run_verify_repo(
     )
     if execute_app and not preflight["ready"]:
         _write_setup_guide(out_dir / "RUNTIME-SETUP.md", profile, preflight)
-    write_runtime_json(out_dir / "environment-summary.json", preflight)
+        event_sink.emit(
+            "artifact_written",
+            artifact_data(out_dir / "RUNTIME-SETUP.md", artifact_type="runtime_setup"),
+            stage="runtime",
+        )
+    _write_runtime_artifact(
+        out_dir / "environment-summary.json",
+        preflight,
+        event_sink=event_sink,
+        stage="runtime",
+        artifact_type="runtime_environment_summary",
+    )
 
     agent_config = {}
     if execute_app and provider and model:
@@ -96,14 +119,45 @@ def run_verify_repo(
         wanted = set(finding_ids)
         findings = [f for f in findings if f.id in wanted]
 
-    write_runtime_json(out_dir / "runtime-profile.json", profile)
-    write_runtime_json(out_dir / "input-findings.json", [f.to_dict() for f in findings])
+    _write_runtime_artifact(
+        out_dir / "runtime-profile.json",
+        profile,
+        event_sink=event_sink,
+        stage="runtime",
+        artifact_type="runtime_profile",
+    )
+    _write_runtime_artifact(
+        out_dir / "input-findings.json",
+        [f.to_dict() for f in findings],
+        event_sink=event_sink,
+        stage="runtime",
+        artifact_type="runtime_input_findings",
+    )
 
     verdicts: list[RuntimeVerdict] = []
     for finding in findings:
+        finding_stage = f"runtime:{finding.id}"
         plugin = select_plugin(profile, finding)
+        setattr(plugin, "event_sink", event_sink)
+        event_sink.emit(
+            "runtime_verification_started",
+            {"finding_id": finding.id, "title": finding.title, "plugin": plugin.name},
+            stage=finding_stage,
+        )
+        finding_start = time.time()
         verdict = plugin.verify(finding, out_dir)
         verdicts.append(verdict)
+        _emit_existing_runtime_artifacts(out_dir / finding.id, event_sink, stage=finding_stage)
+        event_sink.emit(
+            "runtime_verification_finished",
+            {
+                "finding_id": finding.id,
+                "plugin": plugin.name,
+                "status": verdict.status,
+                "elapsed_s": time.time() - finding_start,
+            },
+            stage=finding_stage,
+        )
 
     elapsed = time.time() - start
     summary = {
@@ -116,8 +170,28 @@ def run_verify_repo(
         "elapsed_s": elapsed,
         "verdicts": [v.to_dict() for v in verdicts],
     }
-    write_runtime_json(out_dir / "runtime-summary.json", summary)
+    _write_runtime_artifact(
+        out_dir / "runtime-summary.json",
+        summary,
+        event_sink=event_sink,
+        stage="runtime",
+        artifact_type="runtime_summary",
+    )
     _write_run_markdown(out_dir / "RUNTIME.md", summary)
+    event_sink.emit(
+        "artifact_written",
+        artifact_data(out_dir / "RUNTIME.md", artifact_type="runtime_markdown"),
+        stage="runtime",
+    )
+    event_sink.emit(
+        "runtime_verification_finished",
+        {
+            "status": summary["status"],
+            "counts": summary["counts"],
+            "elapsed_s": elapsed,
+        },
+        stage="runtime",
+    )
     return RuntimeVerifyResult(
         repo_path=repo,
         triage_path=triage_file,
@@ -126,6 +200,44 @@ def run_verify_repo(
         verdicts=verdicts,
         elapsed_s=elapsed,
     )
+
+
+def _write_runtime_artifact(
+    path: Path,
+    data: Any,
+    *,
+    event_sink: EventSinkLike,
+    stage: str,
+    artifact_type: str,
+) -> None:
+    write_runtime_json(path, data)
+    event_sink.emit(
+        "artifact_written",
+        artifact_data(path, artifact_type=artifact_type),
+        stage=stage,
+    )
+
+
+def _emit_existing_runtime_artifacts(
+    finding_dir: Path, event_sink: EventSinkLike, *, stage: str
+) -> None:
+    artifact_types = {
+        "plan.json": "runtime_plan",
+        "probe.json": "runtime_probe",
+        "agent-command.json": "runtime_agent_command",
+        "live-agent-transcript.jsonl": "runtime_live_agent_transcript",
+        "live-agent-output.txt": "runtime_live_agent_output",
+        "verdict.json": "runtime_verdict",
+        "VERDICT.md": "runtime_verdict_markdown",
+    }
+    for name, artifact_type in artifact_types.items():
+        path = finding_dir / name
+        if path.exists():
+            event_sink.emit(
+                "artifact_written",
+                artifact_data(path, artifact_type=artifact_type),
+                stage=stage,
+            )
 
 
 def _resolve_triage_file(path: Path) -> Path:

@@ -43,6 +43,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
+from .events import NULL_EVENT_SINK, EventSinkLike
+
 # ──────────────────────────────────────────────────────────────────────────────
 # ANSI color — shared by cli.py. No dependency; gated on isatty().
 # ──────────────────────────────────────────────────────────────────────────────
@@ -153,6 +155,46 @@ def _progress_line(msg: dict, prefix: str) -> None:
                 print(line, file=sys.stderr, flush=True)
 
 
+def _stage_from_prefix(progress_prefix: str | None) -> str | None:
+    if not progress_prefix:
+        return None
+    return progress_prefix.strip().removeprefix("[").removesuffix("]") or None
+
+
+def _emit_message_events(event_sink: EventSinkLike, msg: dict, stage: str | None) -> None:
+    if not event_sink.enabled:
+        return
+    role = msg.get("role")
+    event_sink.emit(
+        "agent_message",
+        {
+            "role": role,
+            "stop_reason": msg.get("stopReason"),
+            "error_message": msg.get("errorMessage"),
+            "message": _truncate_tool_results(msg),
+        },
+        stage=stage,
+    )
+    if role == "assistant":
+        for block in msg.get("content", []):
+            if isinstance(block, dict) and block.get("type") == "toolCall":
+                event_sink.emit(
+                    "agent_tool_call",
+                    {
+                        "id": block.get("id") or block.get("toolCallId"),
+                        "name": block.get("name"),
+                        "arguments": block.get("arguments"),
+                    },
+                    stage=stage,
+                )
+    elif role == "toolResult":
+        event_sink.emit(
+            "agent_tool_result",
+            {"message": _truncate_tool_results(msg)},
+            stage=stage,
+        )
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # XML tag parsing
 # ──────────────────────────────────────────────────────────────────────────────
@@ -260,6 +302,7 @@ async def run_agent_process(
     tools: list[str] | None = None,
     system_prompt: str | None = None,
     enable_extensions: bool = False,
+    event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> AgentResult:
     """Run a pi coding-agent session via a prepared command launcher.
 
@@ -286,6 +329,7 @@ async def run_agent_process(
     attempt = 0
     assistant_count = 0
     tool_call_count = 0
+    stage = _stage_from_prefix(progress_prefix)
 
     transcript_file = open(transcript_path, "w") if transcript_path else None
     try:
@@ -345,12 +389,14 @@ async def run_agent_process(
                         continue
 
                     etype = event.get("type")
+                    event_sink.emit("pi_event", event, stage=stage)
 
                     if etype == "message_end":
                         msg = event.get("message")
                         if not isinstance(msg, dict):
                             continue
                         result.messages.append(msg)
+                        _emit_message_events(event_sink, msg, stage)
                         if progress_prefix:
                             _progress_line(msg, progress_prefix)
                         if transcript_file:
@@ -364,15 +410,26 @@ async def run_agent_process(
                                 if isinstance(b, dict) and b.get("type") == "toolCall"
                             )
                             if assistant_count % heartbeat_every == 0:
+                                heartbeat_stream = sys.stderr if event_sink.enabled else sys.stdout
                                 print(
                                     f"  [agent] {tool_call_count} tool calls "
-                                    f"({assistant_count} msgs)"
+                                    f"({assistant_count} msgs)",
+                                    file=heartbeat_stream,
                                 )
                             # A turn that terminated in a provider error routes
                             # through the resume path (backoff + --session-id).
                             if msg.get("stopReason") in ("error", "aborted") and msg.get(
                                 "errorMessage"
                             ):
+                                event_sink.emit(
+                                    "agent_error",
+                                    {
+                                        "attempt": attempt,
+                                        "stop_reason": msg.get("stopReason"),
+                                        "error": msg.get("errorMessage"),
+                                    },
+                                    stage=stage,
+                                )
                                 raise RuntimeError(f"pi turn error: {msg.get('errorMessage')}")
                     elif etype == "session":
                         sid = event.get("id")
@@ -380,10 +437,12 @@ async def run_agent_process(
                             # pi honors our --session-id, but trust what it
                             # reports for logging/resume.
                             result.session_id = sid
+                            event_sink.emit("pi_session", {"session_id": sid}, stage=stage)
                     elif etype == "agent_end":
                         # Terminal event. pi has no background tasks, so the
                         # stream ends here; terminate to be safe and return.
                         result.result_message = event
+                        event_sink.emit("agent_end", event, stage=stage)
                         proc.terminate()
                         await proc.wait()
                         return result
@@ -408,11 +467,33 @@ async def run_agent_process(
                     # Retries exhausted. Preserve partial transcript — don't
                     # re-raise.
                     result.error = f"{type(e).__name__} after {attempt} attempt(s): {e}"
+                    event_sink.emit(
+                        "agent_error",
+                        {
+                            "attempt": attempt,
+                            "max_resume_attempts": max_resume_attempts,
+                            "error_type": type(e).__name__,
+                            "error": str(e),
+                        },
+                        stage=stage,
+                    )
                     return result
                 # Backoff then resume. Cap at 300s — a sustained 5xx burst can
                 # outlast shorter caps; 20 attempts × 300s ≈ 1h retry budget,
                 # proportionate to overnight runs.
                 backoff = min(2**attempt, 300)
+                event_sink.emit(
+                    "agent_retry",
+                    {
+                        "attempt": attempt,
+                        "max_resume_attempts": max_resume_attempts,
+                        "session_id": result.session_id,
+                        "backoff_s": backoff,
+                        "error_type": type(e).__name__,
+                        "error": str(e),
+                    },
+                    stage=stage,
+                )
                 print(
                     f"[agent] {type(e).__name__} on attempt {attempt}, "
                     f"resuming session {result.session_id} in {backoff}s: {e}",
@@ -438,6 +519,7 @@ async def run_agent(
     tools: list[str] | None = None,
     system_prompt: str | None = None,
     enable_extensions: bool = False,
+    event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> AgentResult:
     """Run a pi coding-agent session via ``docker exec`` inside ``container``.
 
@@ -474,4 +556,5 @@ async def run_agent(
         tools=tools,
         system_prompt=system_prompt,
         enable_extensions=enable_extensions,
+        event_sink=event_sink,
     )
