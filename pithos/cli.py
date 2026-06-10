@@ -14,7 +14,8 @@ import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .repo_runner import DEFAULT_REPO_MAX_TURNS, DEFAULT_REPO_VOTES, run_repo_static
+from .exec_backend import SANDBOX_MODES
+from .repo_runner import DEFAULT_REPO_VOTES, run_repo_static
 from .repo_source import DEFAULT_REPO_CACHE, redact_secrets, resolve_repo_source
 from .runtime_template import generate_runtime_profile_template, write_runtime_profile_template
 from .runtime_verifier import run_verify_repo
@@ -22,6 +23,7 @@ from . import sandbox
 
 
 DEFAULT_PROVIDER = "azure-openai-responses"
+DEFAULT_SANDBOX_MODE = "docker"
 AZURE_AUTH_MSG = (
     "error: no Azure OpenAI auth found. Set:\n"
     "  AZURE_OPENAI_API_KEY                  (required)\n"
@@ -138,12 +140,14 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--ref", default=None, help="Branch, tag, or commit for GitHub URLs")
     p_run.add_argument("--repo-cache-dir", type=Path, default=DEFAULT_REPO_CACHE)
     p_run.add_argument("--results-dir", type=Path, default=Path("results"))
-    p_run.add_argument("--max-turns", type=int, default=DEFAULT_REPO_MAX_TURNS)
     p_run.add_argument(
-        "--verify-max-turns",
-        type=int,
-        default=25,
-        help="Maximum turns for live verification-agent runs",
+        "--sandbox-mode",
+        choices=SANDBOX_MODES,
+        default=os.environ.get("PITHOS_SANDBOX_MODE", DEFAULT_SANDBOX_MODE),
+        help=(
+            "Static agent isolation mode: docker runs agents in containers; "
+            "local runs pi directly and trusts the outer environment"
+        ),
     )
     p_run.add_argument("--votes", type=int, default=DEFAULT_REPO_VOTES)
     p_run.add_argument("--max-findings", type=int, default=12)
@@ -247,6 +251,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if not args.model:
         print("error: --model required (or set PITHOS_MODEL)", file=sys.stderr)
         return 1
+    if args.sandbox_mode not in SANDBOX_MODES:
+        allowed = ", ".join(SANDBOX_MODES)
+        print(
+            f"error: invalid sandbox mode {args.sandbox_mode!r}; choose {allowed}", file=sys.stderr
+        )
+        return 1
 
     pi_config_dir = sandbox.resolve_pi_config_dir(args.pi_config_dir)
     agent_env, auth_error = _resolve_agent_env(args.provider, pi_config_dir)
@@ -281,6 +291,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     print(f"  repo:        {repo_path.resolve()}")
     print(f"  provider:    {args.provider}")
     print(f"  model:       {args.model}")
+    print(f"  sandbox:     {args.sandbox_mode}")
     if pi_config_dir:
         print(f"  pi config:   {pi_config_dir}")
     print(f"  advisories:  {args.advisories}")
@@ -298,11 +309,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 agent_env=agent_env,
                 results_dir=args.results_dir,
                 pi_config_dir=pi_config_dir,
-                max_turns=args.max_turns,
                 votes=args.votes,
                 max_findings=args.max_findings,
                 allow_web=allow_web,
                 collect_advisories=args.advisories,
+                sandbox_mode=args.sandbox_mode,
             )
         )
         verify = run_verify_repo(
@@ -317,7 +328,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
             model=args.model,
             agent_env=agent_env,
             pi_config_dir=pi_config_dir,
-            max_agent_turns=args.verify_max_turns,
         )
     except KeyboardInterrupt:
         raise

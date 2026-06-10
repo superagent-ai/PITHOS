@@ -27,6 +27,7 @@ export GH_TOKEN=...              # private HTTPS GitHub repos
 export FIRECRAWL_API_KEY=...     # optional web search
 export PITHOS_PROVIDER=openai    # any Pi provider
 export PITHOS_MODEL=gpt-5.1
+export PITHOS_SANDBOX_MODE=docker # docker (default) or local
 ```
 
 ## Run
@@ -43,7 +44,13 @@ pithos run /path/to/repo --provider custom-proxy --model my-model --pi-config-di
 GH_TOKEN=... pithos run https://github.com/owner/private-repo --model gpt-5.5
 pithos run /path/to/repo --model gpt-5.5 --no-advisories
 FIRECRAWL_API_KEY=... pithos run git@github.com:owner/repo.git --model gpt-5.5 --web
+pithos run /path/to/repo --model gpt-5.5 --sandbox-mode local
 ```
+
+Static scan agents use `--sandbox-mode docker` by default. Use `--sandbox-mode
+local` only inside a disposable outer environment such as Daytona, an ephemeral
+CI worker, or a throwaway VM; local mode runs `pi` directly and does not provide
+PITHOS-managed process isolation.
 
 ## Live Verification
 
@@ -105,7 +112,8 @@ Artifacts are written under `results/<repo>/<timestamp>/`:
 
 ## Notes
 
-- Target repositories are mounted read-only.
+- Target repositories are mounted read-only in Docker mode. Local sandbox mode
+  uses a disposable copied workspace and relies on outer isolation.
 - GitHub URL sources use full clones, not shallow clones.
 - PITHOS passes `--provider` and `--model` through to Pi.
 - Private GitHub tokens are not written into remotes or summaries.

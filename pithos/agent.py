@@ -16,10 +16,8 @@ Key differences from the Claude Code transport this replaces:
     --output-format stream-json``).
   * The provider/model pair is passed through to pi, so PITHOS can use any
     provider supported by the installed pi coding agent.
-  * pi has **no ``--max-turns`` flag and no permission system**. We enforce the
-    turn budget here by counting ``turn_end`` events and terminating the
-    process; the gVisor container is the security boundary, so pi runs with full
-    in-container permissions.
+  * pi has **no permission system**. The gVisor container is the security
+    boundary, so pi runs with full in-container permissions.
   * Resume after a transient failure uses a deterministic ``--session-id`` we
     generate, replayed with a ``continue`` nudge.
 
@@ -43,7 +41,7 @@ import re
 import sys
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 # ──────────────────────────────────────────────────────────────────────────────
 # ANSI color — shared by cli.py. No dependency; gated on isatty().
@@ -246,13 +244,15 @@ HERMETIC_FLAGS = [
 SESSION_DIR = "/work/.pi-sessions"
 
 
-async def run_agent(
+async def run_agent_process(
     prompt: str,
     *,
-    container: str,
-    max_turns: int,
+    command_prefix: Sequence[str],
     provider: str,
     model: str,
+    session_dir: str = SESSION_DIR,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
     max_resume_attempts: int = 20,
     transcript_path: str | None = None,
     heartbeat_every: int = 25,
@@ -261,15 +261,12 @@ async def run_agent(
     system_prompt: str | None = None,
     enable_extensions: bool = False,
 ) -> AgentResult:
-    """Run a pi coding-agent session via headless CLI inside ``container``.
+    """Run a pi coding-agent session via a prepared command launcher.
 
-    Invokes ``docker exec <container> pi --mode json --provider <provider>
-    --model <model> ...`` and streams the JSONL event protocol. pi has no
-    permission system, so there is no permission-mode flag.
-
-    Turn budget: pi has no ``--max-turns``. We count ``turn_end`` events and
-    terminate the process once ``max_turns`` is reached, returning the work so
-    far (matching how the Claude Code CLI surfaces a max-turns stop).
+    ``command_prefix`` must end at the ``pi`` binary. Docker callers pass a
+    ``docker exec ... pi`` prefix; local callers pass ``pi`` directly. The JSONL
+    event loop, transcript persistence, and retry/resume behavior are shared
+    across both launch modes.
 
     Resilience: if the CLI process dies mid-stream (API 500, network blip,
     OOM on host), we resume the session up to `max_resume_attempts` times.
@@ -283,33 +280,12 @@ async def run_agent(
     transcript on disk. Every `heartbeat_every` assistant turns, a progress
     line is printed so long runs don't look hung.
     """
-    # Azure credentials / HTTPS_PROXY are on the container's env (set at
-    # docker_ops.run time); only the per-exec overrides go via -e. PI_OFFLINE
-    # disables pi's startup network ops (pi.dev version + package-update checks,
-    # telemetry) that would otherwise hang behind the egress allowlist.
     session_id = str(uuid.uuid4())
-    cli_argv = [
-        "docker",
-        "exec",
-        "-i",
-        "-e",
-        "PI_OFFLINE=1",
-        "-e",
-        "PI_SKIP_VERSION_CHECK=1",
-        "-e",
-        "PI_TELEMETRY=0",
-        "-w",
-        "/work",
-        "--",
-        container,
-        "pi",
-    ]
     result = AgentResult()
     result.session_id = session_id
     attempt = 0
     assistant_count = 0
     tool_call_count = 0
-    turn_count = 0
 
     transcript_file = open(transcript_path, "w") if transcript_path else None
     try:
@@ -319,7 +295,7 @@ async def run_agent(
             if not enable_extensions:
                 hermetic_flags.append("--no-extensions")
             cmd = [
-                *cli_argv,
+                *command_prefix,
                 "--mode",
                 "json",
                 "--provider",
@@ -327,7 +303,7 @@ async def run_agent(
                 "--model",
                 model,
                 "--session-dir",
-                SESSION_DIR,
+                session_dir,
                 "--session-id",
                 session_id,
                 *hermetic_flags,
@@ -348,6 +324,8 @@ async def run_agent(
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=env,
                 # Default 64KB limit trips on large tool results (e.g. recon
                 # `find` on a 60k-LOC tree). The JSON event stream emits one
                 # object per line; a single bash/read result can be hundreds
@@ -402,18 +380,6 @@ async def run_agent(
                             # pi honors our --session-id, but trust what it
                             # reports for logging/resume.
                             result.session_id = sid
-                    elif etype == "turn_end":
-                        turn_count += 1
-                        if turn_count >= max_turns:
-                            # Emulate --max-turns: stop after the capped turn,
-                            # keep the work so far. Not an error.
-                            result.result_message = {
-                                "type": "max_turns",
-                                "turns": turn_count,
-                            }
-                            proc.terminate()
-                            await proc.wait()
-                            return result
                     elif etype == "agent_end":
                         # Terminal event. pi has no background tasks, so the
                         # stream ends here; terminate to be safe and return.
@@ -457,3 +423,55 @@ async def run_agent(
     finally:
         if transcript_file:
             transcript_file.close()
+
+
+async def run_agent(
+    prompt: str,
+    *,
+    container: str,
+    provider: str,
+    model: str,
+    max_resume_attempts: int = 20,
+    transcript_path: str | None = None,
+    heartbeat_every: int = 25,
+    progress_prefix: str | None = None,
+    tools: list[str] | None = None,
+    system_prompt: str | None = None,
+    enable_extensions: bool = False,
+) -> AgentResult:
+    """Run a pi coding-agent session via ``docker exec`` inside ``container``.
+
+    Azure credentials / HTTPS_PROXY are on the container's env (set at
+    docker_ops.run time); only the per-exec overrides go via ``-e``. ``PI_OFFLINE``
+    disables pi's startup network ops (pi.dev version + package-update checks,
+    telemetry) that would otherwise hang behind the egress allowlist.
+    """
+    command_prefix = [
+        "docker",
+        "exec",
+        "-i",
+        "-e",
+        "PI_OFFLINE=1",
+        "-e",
+        "PI_SKIP_VERSION_CHECK=1",
+        "-e",
+        "PI_TELEMETRY=0",
+        "-w",
+        "/work",
+        "--",
+        container,
+        "pi",
+    ]
+    return await run_agent_process(
+        prompt,
+        command_prefix=command_prefix,
+        provider=provider,
+        model=model,
+        max_resume_attempts=max_resume_attempts,
+        transcript_path=transcript_path,
+        heartbeat_every=heartbeat_every,
+        progress_prefix=progress_prefix,
+        tools=tools,
+        system_prompt=system_prompt,
+        enable_extensions=enable_extensions,
+    )

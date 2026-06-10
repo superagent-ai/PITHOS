@@ -54,7 +54,6 @@ def run_verify_repo(
     model: str | None = None,
     agent_env: dict[str, str] | None = None,
     pi_config_dir: Path | None = None,
-    max_agent_turns: int = 25,
 ) -> RuntimeVerifyResult:
     start = time.time()
     triage_file = _resolve_triage_file(triage_path)
@@ -68,7 +67,6 @@ def run_verify_repo(
         allow_inferred_runtime=allow_inferred_runtime,
         provider=provider,
         model=model,
-        max_agent_turns=max_agent_turns,
     )
     if execute_app and not preflight["ready"]:
         _write_setup_guide(out_dir / "RUNTIME-SETUP.md", profile, preflight)
@@ -80,7 +78,6 @@ def run_verify_repo(
             "runner": "pi",
             "provider": provider,
             "model": model,
-            "max_turns": max_agent_turns,
             "pi_config_dir": str(pi_config_dir) if pi_config_dir else None,
             "auth_env_keys": sorted((agent_env or {}).keys()),
         }
@@ -217,7 +214,6 @@ def _environment_preflight(
     allow_inferred_runtime: bool,
     provider: str | None,
     model: str | None,
-    max_agent_turns: int,
 ) -> dict[str, Any]:
     required = required_env_names(profile)
     missing = [name for name in required if not os.environ.get(name)]
@@ -282,7 +278,6 @@ def _environment_preflight(
             "configured": bool(provider and model) or has_agent_command,
             "provider": provider,
             "model": model,
-            "max_turns": max_agent_turns,
             "command": bool(has_agent_command),
         },
     }
