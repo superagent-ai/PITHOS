@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -14,7 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .runtime_profile import AppRuntimeProfile
+from . import agent_image, docker_ops, sandbox as agent_sandbox
+from .runtime_profile import AppRuntimeProfile, required_env_names
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,8 @@ class EphemeralAppSandbox:
         self.root: Path | None = None
         self.repo_copy: Path | None = None
         self._processes: list[subprocess.Popen] = []
+        self.docker_image: str | None = None
+        self._container: str | None = None
 
     def __enter__(self) -> "EphemeralAppSandbox":
         self._tmp = tempfile.TemporaryDirectory(prefix="vp-runtime-")
@@ -73,47 +78,82 @@ class EphemeralAppSandbox:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+        if self._container:
+            docker_ops.rm(self._container)
         if self._tmp:
             self._tmp.cleanup()
 
     def env(self) -> dict[str, str]:
         e = os.environ.copy()
-        e.update(self.profile.env)
+        for key, value in self.profile.env.items():
+            e[key] = _resolve_env_value(value)
         e.setdefault("NODE_ENV", "test")
         return e
 
-    def run(self, command: str, *, timeout: int = 300) -> CommandResult:
+    def verification_env(self) -> dict[str, str]:
+        """Return only profile-declared env vars for containerized live agents."""
+        e: dict[str, str] = {}
+        for name in required_env_names(self.profile):
+            if value := os.environ.get(name):
+                e[name] = value
+        for key, value in self.profile.env.items():
+            e[key] = _resolve_env_value(value)
+        e.setdefault("NODE_ENV", "test")
+        return e
+
+    def run(
+        self,
+        command: str,
+        *,
+        timeout: int = 300,
+        extra_env: dict[str, str] | None = None,
+    ) -> CommandResult:
         if not self.repo_copy:
             raise RuntimeError("sandbox has not been entered")
+        env = self.env()
+        env.update(extra_env or {})
         start = time.time()
-        r = subprocess.run(
-            command,
-            cwd=self.repo_copy,
-            shell=True,
-            env=self.env(),
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-        )
+        if self.backend == "docker":
+            r = self._docker_exec(command, timeout=timeout, extra_env=extra_env)
+            stdout = r[1]
+            stderr = r[2]
+            returncode = r[0]
+        else:
+            p = subprocess.run(
+                command,
+                cwd=self.repo_copy,
+                shell=True,
+                env=env,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=timeout,
+            )
+            stdout = p.stdout
+            stderr = p.stderr
+            returncode = p.returncode
         result = CommandResult(
             command=command,
-            returncode=r.returncode,
-            stdout=r.stdout,
-            stderr=r.stderr,
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
             elapsed_s=time.time() - start,
         )
         self._write_command_log(result)
         return result
 
-    def start(self, command: str | None = None) -> subprocess.Popen:
+    def start(self, command: str | None = None, *, name: str | None = None) -> subprocess.Popen:
         if not self.repo_copy:
             raise RuntimeError("sandbox has not been entered")
         cmd = command or self.profile.start_command
         if not cmd:
             raise RuntimeError("runtime profile has no start command")
-        log_path = self.out_dir / "sandbox" / f"process-{len(self._processes)}.log"
+        suffix = _safe_log_name(name) if name else str(len(self._processes))
+        log_path = self.out_dir / "sandbox" / f"process-{suffix}.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.backend == "docker":
+            self._docker_start(cmd, log_path)
+            return _DockerProcess()
         log = open(log_path, "w", encoding="utf-8")
         proc = subprocess.Popen(
             cmd,
@@ -133,6 +173,24 @@ class EphemeralAppSandbox:
             return False
         deadline = time.time() + timeout
         while time.time() < deadline:
+            if self.backend == "docker":
+                try:
+                    rc, stdout, _stderr = self._docker_exec(
+                        "curl --max-time 3 -k -s -o /dev/null "
+                        f"-w '%{{http_code}}' {shlex.quote(target)}",
+                        timeout=10,
+                    )
+                except subprocess.TimeoutExpired:
+                    rc, stdout = 1, ""
+                if rc == 0:
+                    try:
+                        status = int(stdout.strip()[-3:])
+                    except ValueError:
+                        status = 0
+                    if 200 <= status < 500:
+                        return True
+                time.sleep(1)
+                continue
             try:
                 with urllib.request.urlopen(target, timeout=3) as resp:
                     if 200 <= resp.status < 500:
@@ -143,11 +201,65 @@ class EphemeralAppSandbox:
 
     def prepare(self, *, build: bool = False, seed: bool = False) -> list[CommandResult]:
         results: list[CommandResult] = []
+        if _docker_build_config(self.profile):
+            results.append(self.docker_build())
+        if self.profile.install_command:
+            results.append(self.run(self.profile.install_command, timeout=1800))
         if build and self.profile.build_command:
             results.append(self.run(self.profile.build_command, timeout=1800))
         if seed and self.profile.seed_command:
             results.append(self.run(self.profile.seed_command, timeout=600))
         return results
+
+    def docker_build(self) -> CommandResult:
+        if not self.repo_copy:
+            raise RuntimeError("sandbox has not been entered")
+        config = _docker_build_config(self.profile)
+        if not config:
+            raise RuntimeError("runtime profile has no Dockerfile build config")
+        cursor_dir = self.repo_copy / ".cursor"
+        dockerfile = (cursor_dir / str(config.get("dockerfile") or "Dockerfile")).resolve()
+        context = (cursor_dir / str(config.get("context") or ".")).resolve()
+        if not dockerfile.is_file():
+            raise RuntimeError(f"Dockerfile not found: {dockerfile}")
+        tag = f"pithos-runtime-{int(time.time())}"
+        command = (
+            f"docker build -t {shlex.quote(tag)} "
+            f"-f {shlex.quote(str(dockerfile))} {shlex.quote(str(context))}"
+        )
+        start = time.time()
+        r = subprocess.run(
+            ["docker", "build", "-t", tag, "-f", str(dockerfile), str(context)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=int(self.profile.environment.get("docker_build_timeout_s") or 1800),
+        )
+        result = CommandResult(
+            command=command,
+            returncode=r.returncode,
+            stdout=r.stdout,
+            stderr=r.stderr,
+            elapsed_s=time.time() - start,
+        )
+        self._write_command_log(result)
+        if r.returncode == 0:
+            self.docker_image = tag
+        return result
+
+    def start_services(self) -> list[str]:
+        started: list[str] = []
+        for name, command in _service_commands(self.profile.services):
+            self.start(command, name=f"service-{name}")
+            started.append(name)
+        return started
+
+    def start_terminals(self) -> list[str]:
+        started: list[str] = []
+        for idx, command in enumerate(self.profile.terminals):
+            self.start(command, name=f"terminal-{idx}")
+            started.append(command)
+        return started
 
     def _write_command_log(self, result: CommandResult) -> None:
         log_dir = self.out_dir / "sandbox"
@@ -157,7 +269,138 @@ class EphemeralAppSandbox:
         path.write_text(
             f"$ {result.command}\n"
             f"exit={result.returncode} elapsed={result.elapsed_s:.3f}s\n\n"
-            f"--- stdout ---\n{result.stdout}\n\n"
-            f"--- stderr ---\n{result.stderr}\n",
+            f"--- stdout ---\n{_redact(result.stdout, self.env())}\n\n"
+            f"--- stderr ---\n{_redact(result.stderr, self.env())}\n",
             encoding="utf-8",
         )
+
+    @property
+    def backend(self) -> str:
+        raw = (
+            self.profile.environment.get("sandbox")
+            or self.profile.environment.get("backend")
+            or os.environ.get("PITHOS_RUNTIME_SANDBOX_BACKEND")
+            or "docker"
+        )
+        backend = str(raw)
+        if backend not in {"docker", "subprocess"}:
+            raise RuntimeError(f"unsupported runtime sandbox backend: {backend}")
+        return backend
+
+    def _ensure_container(self) -> str:
+        if self._container:
+            return self._container
+        if not self.repo_copy:
+            raise RuntimeError("sandbox has not been entered")
+        image = agent_image.ensure_base()
+        name = f"pithos-runtime-{int(time.time())}-{os.getpid()}"
+        network = self.profile.environment.get("network")
+        if not isinstance(network, str):
+            network = agent_sandbox.network()
+        self._container = docker_ops.run(
+            image,
+            name=name,
+            runtime=agent_sandbox.runtime(),
+            network=network,
+            memory=str(self.profile.environment.get("memory") or "4g"),
+            env={**agent_sandbox.container_env({}), **self.verification_env()},
+            mounts=[
+                (str(self.repo_copy), "/work/repo", "rw"),
+                (str(self.out_dir), "/work/artifacts", "rw"),
+            ],
+        )
+        docker_ops.exec_sh(self._container, "corepack enable >/dev/null 2>&1 || true", timeout=60)
+        return self._container
+
+    def _docker_exec(
+        self,
+        command: str,
+        *,
+        timeout: int,
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[int, str, str]:
+        container = self._ensure_container()
+        exec_cmd = ["docker", "exec"]
+        for key, value in (extra_env or {}).items():
+            exec_cmd += ["-e", f"{key}={value}"]
+        exec_cmd += [container, "sh", "-c", f"cd /work/repo && {command}"]
+        r = subprocess.run(
+            exec_cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+        return r.returncode, r.stdout, r.stderr
+
+    def _docker_start(self, command: str, log_path: Path) -> None:
+        container = self._ensure_container()
+        container_log = f"/work/artifacts/sandbox/{log_path.name}"
+        subprocess.run(
+            [
+                "docker",
+                "exec",
+                container,
+                "sh",
+                "-c",
+                f"mkdir -p /work/artifacts/sandbox && cd /work/repo && "
+                f"({command}) > {shlex.quote(container_log)} 2>&1 &",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+
+class _DockerProcess:
+    def poll(self) -> int | None:
+        return None
+
+    def terminate(self) -> None:
+        return None
+
+    def wait(self, timeout: int | None = None) -> int:
+        return 0
+
+    def kill(self) -> None:
+        return None
+
+
+def _resolve_env_value(value: str) -> str:
+    if value.startswith("env:"):
+        return os.environ.get(value[4:], "")
+    match = re.match(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$", value)
+    if match:
+        return os.environ.get(match.group(1), "")
+    return value
+
+
+def _service_commands(services: dict[str, Any]) -> list[tuple[str, str]]:
+    commands: list[tuple[str, str]] = []
+    for name, value in services.items():
+        if isinstance(value, str):
+            commands.append((str(name), value))
+        elif isinstance(value, dict):
+            command = value.get("start") or value.get("command")
+            if command:
+                commands.append((str(name), str(command)))
+    return commands
+
+
+def _docker_build_config(profile: AppRuntimeProfile) -> dict[str, Any] | None:
+    build = profile.environment.get("build")
+    return build if isinstance(build, dict) and build.get("dockerfile") else None
+
+
+def _safe_log_name(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", value).strip("-") or "process"
+
+
+def _redact(text: str, env: dict[str, str]) -> str:
+    redacted = text
+    for key, value in env.items():
+        if len(value) >= 8 and any(
+            token in key.upper() for token in ("KEY", "TOKEN", "SECRET", "PASS")
+        ):
+            redacted = redacted.replace(value, "<redacted>")
+    return redacted

@@ -203,6 +203,14 @@ class AgentResult:
         return last_assistant
 
     @property
+    def assistant_text(self) -> str:
+        return "\n\n".join(
+            _blocks_to_text(msg.get("content"))
+            for msg in self.messages
+            if msg.get("role") == "assistant"
+        )
+
+    @property
     def last_assistant_message(self) -> str:
         for msg in reversed(self.messages):
             if msg.get("role") == "assistant":

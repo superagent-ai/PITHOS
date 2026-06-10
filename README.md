@@ -3,7 +3,7 @@
 A port of Anthropic's Mythos reference harness for Pi.
 
 ```text
-dependency advisories -> threat model -> static scan -> triage -> source-oracle verification
+dependency advisories -> threat model -> static scan -> triage -> verification
 ```
 
 ## Install
@@ -45,6 +45,50 @@ pithos run /path/to/repo --model gpt-5.5 --no-advisories
 FIRECRAWL_API_KEY=... pithos run git@github.com:owner/repo.git --model gpt-5.5 --web
 ```
 
+## Live Verification
+
+Live verification is opt-in. PITHOS first needs a runtime profile that describes
+how to install/start the target app and which env vars, personas, services, and
+mocks are safe to use. Local live verification defaults to `environment.sandbox:
+docker`, so install/start/healthcheck and profile-declared verifier commands run
+inside a Docker container, not on the host checkout.
+
+Generate a starter profile:
+
+```bash
+pithos runtime init /path/to/repo
+pithos runtime init /path/to/repo --dry-run
+```
+
+The initializer inspects package scripts, lockfiles, `.cursor/environment.json`,
+`.env.example`, Supabase migrations, Dockerfile hints, and common integrations.
+It writes variable names only. It intentionally ignores `.env.local`.
+
+Review `.pithos/runtime.yaml`, then export every required variable explicitly:
+
+```bash
+export NEXT_PUBLIC_SUPABASE_URL=...
+export NEXT_PUBLIC_SUPABASE_ANON_KEY=...
+export SUPABASE_SERVICE_ROLE_KEY=...
+export PITHOS_ATTACKER_TOKEN=...
+export PITHOS_VICTIM_TOKEN=...
+```
+
+Run with live verification enabled:
+
+```bash
+pithos run /path/to/repo \
+  --provider google \
+  --model gemini-2.5-pro \
+  --execute-app \
+  --runtime-profile /path/to/repo/.pithos/runtime.yaml
+```
+
+If setup is incomplete, PITHOS writes `verify/RUNTIME-SETUP.md` with the missing
+env vars, personas, mocks, or profile fields. Live verification does not load
+`.env.local` or other env files; secrets must come from the process environment
+or your secret manager.
+
 ## Output
 
 Artifacts are written under `results/<repo>/<timestamp>/`:
@@ -54,6 +98,8 @@ Artifacts are written under `results/<repo>/<timestamp>/`:
 - `DEPENDENCY-ADVISORIES.md`
 - `VULN-FINDINGS.json`
 - `TRIAGE.json`
+- `verify/environment-summary.json`
+- `verify/RUNTIME-SETUP.md` when live setup is incomplete
 - `verify/runtime-summary.json`
 - `run-summary.json`
 
@@ -66,4 +112,5 @@ Artifacts are written under `results/<repo>/<timestamp>/`:
 - Dependency advisories are checked by default through OSV for exact versions PITHOS can identify; use `--no-advisories` to skip this stage.
 - Firecrawl is installed only for `--web` runs and is optional model web context. Advisory lookup does not depend on Firecrawl.
 - Static-only runs report verification as `completed_static_only` when runtime probes are intentionally disabled.
+- Live verification runs target code only in a disposable copied workspace, never in the original checkout.
 

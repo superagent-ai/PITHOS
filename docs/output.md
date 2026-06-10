@@ -24,18 +24,73 @@ from supported manifests and lockfiles, queries OSV, and passes a compact summar
 to the scan and triage prompts. Advisory lookup failures are non-fatal and are
 recorded in the advisory artifacts and run summary.
 
-## Source-Oracle Verification
+## Runtime Verification
 
-- `verify/runtime-summary.json`: deterministic source-oracle verification summary.
+- `verify/environment-summary.json`: runtime profile and environment preflight summary.
+- `verify/RUNTIME-SETUP.md`: setup guide written when live verification is requested but
+  required profile, env vars, personas, mocks, or agent configuration are missing.
+- `verify/runtime-summary.json`: deterministic source-oracle and live verification summary.
+- `verify/runtime-profile.json`: loaded or inferred runtime profile, with secret values omitted.
+- `verify/input-findings.json`: merged findings passed to verification.
 - `verify/<finding-id>/plan.json`: selected verification plan.
-- `verify/<finding-id>/probe.json`: source-oracle probe evidence.
+- `verify/<finding-id>/probe.json`: source-oracle or live-agent probe description.
 - `verify/<finding-id>/verdict.json`: verification verdict.
 - `verify/<finding-id>/VERDICT.md`: readable verdict.
+- `verify/<finding-id>/live-agent-transcript.jsonl`: live verification-agent transcript when
+  the Pi agent path is used.
+- `verify/<finding-id>/agent-command.json`: command/setup log when a profile-declared
+  `verification.agent_command` is used.
 
-The verifier does not execute the target application in the first production
-milestone.
+By default, PITHOS does not execute the target application. Source-oracle and SQL
+checks can still confirm or disprove findings using deterministic inspection.
 
 When app execution is disabled, PITHOS reports verification status as
 `completed_static_only`. Individual runtime probe verdicts may still be
 `blocked`, which means PITHOS intentionally did not execute the target app to
 reproduce the finding.
+
+Live verification is opt-in with `--execute-app`. PITHOS then expects an explicit
+`.pithos/runtime.yaml` profile unless `--allow-inferred-runtime` is passed. The
+profile can declare Cursor Cloud Agent-style setup:
+
+```yaml
+environment:
+  sandbox: docker
+  install: pnpm install
+  start: pnpm dev --hostname 0.0.0.0
+  healthcheck: http://127.0.0.1:3000/
+  build:
+    dockerfile: Dockerfile
+    context: ..
+required_env:
+  - PITHOS_ATTACKER_TOKEN
+  - PITHOS_VICTIM_TOKEN
+personas:
+  attacker:
+    auth_header_env: PITHOS_ATTACKER_TOKEN
+  victim:
+    auth_header_env: PITHOS_VICTIM_TOKEN
+mocks:
+  stripe: true
+verification:
+  execute_app: true
+```
+
+Secret values should come from the shell, CI secret store, or Cursor-style
+environment secrets. The profile should name variables, not contain secret
+values.
+
+Live verification does not load `.env.local` or other env files. Every runtime
+secret or persona token must be explicitly present in the process environment
+and listed through `required_env`, `env`, `personas`, `services`, or `mocks`.
+
+Users can generate a starter profile with:
+
+```bash
+pithos runtime init /path/to/repo
+```
+
+The initializer inspects package scripts, lockfiles, `.cursor/environment.json`,
+`.env.example`, Supabase migrations, Dockerfiles, and common integrations. It
+writes variable names only and intentionally ignores `.env.local`. Use
+`--dry-run` to preview or `--force` to overwrite an existing profile.

@@ -19,10 +19,33 @@ def test_extract_json_accepts_fenced_payload():
     assert repo_runner._extract_json(text, "findings_json", []) == [{"id": "F001", "title": "x"}]
 
 
-def test_run_stage_marks_missing_tag_as_error(tmp_path, monkeypatch):
+def test_extract_json_recovers_missing_tag_payloads():
+    findings_text = """\
+## VULNERABILITY REPORT
+
+```json
+[{"id": "F001", "title": "Missing auth", "severity": "high"}]
+```
+"""
+    triage_text = """\
+Triage result:
+{"findings":[{"id":"F001","verdict":"confirmed"}],"summary":{"confirmed":1}}
+"""
+
+    assert repo_runner._extract_json(findings_text, "findings_json", []) == [
+        {"id": "F001", "title": "Missing auth", "severity": "high"}
+    ]
+    assert repo_runner._extract_json(triage_text, "triage_json", {}) == {
+        "findings": [{"id": "F001", "verdict": "confirmed"}],
+        "summary": {"confirmed": 1},
+    }
+
+
+def test_run_stage_returns_assistant_text_when_tag_missing(tmp_path, monkeypatch):
     class FakeResult:
         error = None
         result_message = {"type": "max_turns", "turns": 1}
+        assistant_text = '[{"id":"F001","title":"x"}]'
 
         def find_tagged_message(self, tag):
             return ""
@@ -55,8 +78,8 @@ def test_run_stage_marks_missing_tag_as_error(tmp_path, monkeypatch):
         )
     )
 
-    assert text == ""
-    assert error == "missing <findings_json> artifact before max_turns"
+    assert text == '[{"id":"F001","title":"x"}]'
+    assert error is None
 
 
 def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkeypatch):
@@ -123,3 +146,103 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     assert summary["artifacts"]["dependency_advisories_json"] == "DEPENDENCY-ADVISORIES.json"
     assert not (repo / "THREAT_MODEL.md").exists()
     assert not (repo / "TRIAGE.json").exists()
+
+
+def test_run_repo_static_recovers_json_without_xml_tags(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "package.json").write_text("{}\n")
+
+    async def fake_stage(**kwargs):
+        prefix = kwargs["progress_prefix"]
+        if prefix == "[repo:threat]":
+            return ("# Threat Model\n\nAuth surface.", None)
+        if prefix == "[repo:scan]":
+            return (
+                "## VULNERABILITY REPORT\n\n"
+                '```json\n[{"id":"F001","title":"Missing auth","severity":"high"}]\n```\n',
+                None,
+            )
+        if prefix == "[repo:triage]":
+            return (
+                "Triage result:\n"
+                '{"findings":[{"id":"F001","verdict":"confirmed"}],"summary":{"confirmed":1}}',
+                None,
+            )
+        raise AssertionError(prefix)
+
+    monkeypatch.setattr(repo_runner, "_run_stage", fake_stage)
+
+    result = asyncio.run(
+        repo_runner.run_repo_static(
+            repo_path=repo,
+            provider="openai",
+            model="gpt-5.5",
+            agent_env={},
+            results_dir=tmp_path / "results",
+            max_turns=3,
+            votes=1,
+            max_findings=1,
+            collect_advisories=False,
+        )
+    )
+
+    assert result.status == "completed"
+    assert result.errors == []
+    assert result.findings[0]["id"] == "F001"
+    assert result.triage["findings"][0]["verdict"] == "confirmed"
+
+
+def test_run_repo_static_repairs_prose_only_scan_and_triage(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "package.json").write_text("{}\n")
+
+    async def fake_stage(**kwargs):
+        prefix = kwargs["progress_prefix"]
+        if prefix == "[repo:threat]":
+            return ("# Threat Model\n\nAuth surface.", None)
+        if prefix == "[repo:scan]":
+            return ("## VULNERABILITY REPORT\n\nF001: Missing auth on admin route.", None)
+        if prefix == "[repo:scan:repair]":
+            assert kwargs["tools"] == []
+            return (
+                "<findings_json>"
+                '[{"id":"F001","title":"Missing auth","severity":"high"}]'
+                "</findings_json>"
+                "<findings_markdown>F001 repaired.</findings_markdown>",
+                None,
+            )
+        if prefix == "[repo:triage]":
+            return ("The candidate finding is confirmed based on the stated evidence.", None)
+        if prefix == "[repo:triage:repair]":
+            assert kwargs["tools"] == []
+            return (
+                "<triage_json>"
+                '{"findings":[{"id":"F001","verdict":"confirmed"}],"summary":{"confirmed":1}}'
+                "</triage_json>"
+                "<triage_markdown>F001 confirmed.</triage_markdown>",
+                None,
+            )
+        raise AssertionError(prefix)
+
+    monkeypatch.setattr(repo_runner, "_run_stage", fake_stage)
+
+    result = asyncio.run(
+        repo_runner.run_repo_static(
+            repo_path=repo,
+            provider="openai",
+            model="gpt-5.5",
+            agent_env={},
+            results_dir=tmp_path / "results",
+            max_turns=3,
+            votes=1,
+            max_findings=1,
+            collect_advisories=False,
+        )
+    )
+
+    assert result.status == "completed"
+    assert result.errors == []
+    assert result.findings[0]["title"] == "Missing auth"
+    assert result.triage["findings"][0]["verdict"] == "confirmed"

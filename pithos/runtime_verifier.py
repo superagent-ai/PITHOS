@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -14,7 +16,7 @@ from typing import Any
 from .repo_runner import _safe_repo_name
 from .runtime_artifacts import RuntimeFinding, RuntimeVerdict, write_runtime_json
 from .runtime_plugins import select_plugin
-from .runtime_profile import AppRuntimeProfile, load_runtime_profile
+from .runtime_profile import AppRuntimeProfile, load_runtime_profile, required_env_names
 
 
 @dataclass(frozen=True)
@@ -32,7 +34,9 @@ class RuntimeVerifyResult:
             return "runtime_findings_confirmed"
         if not self.profile.verification.get("execute_app"):
             return "completed_static_only"
-        if any(v.status in {"blocked", "inconclusive_runtime"} for v in self.verdicts):
+        if any(
+            v.status in {"blocked", "inconclusive_runtime", "unsafe_to_test"} for v in self.verdicts
+        ):
             return "completed_with_unverified"
         return "completed"
 
@@ -45,22 +49,56 @@ def run_verify_repo(
     results_dir: Path | None = None,
     finding_ids: list[str] | None = None,
     execute_app: bool = False,
+    allow_inferred_runtime: bool = False,
+    provider: str | None = None,
+    model: str | None = None,
+    agent_env: dict[str, str] | None = None,
+    pi_config_dir: Path | None = None,
+    max_agent_turns: int = 25,
 ) -> RuntimeVerifyResult:
     start = time.time()
     triage_file = _resolve_triage_file(triage_path)
     repo = (repo_path or _repo_from_summary(triage_file) or Path.cwd()).expanduser().resolve()
     profile = load_runtime_profile(repo, profile_path)
+    out_dir = results_dir or triage_file.parent / "runtime"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    preflight = _environment_preflight(
+        profile,
+        execute_app=execute_app,
+        allow_inferred_runtime=allow_inferred_runtime,
+        provider=provider,
+        model=model,
+        max_agent_turns=max_agent_turns,
+    )
+    if execute_app and not preflight["ready"]:
+        _write_setup_guide(out_dir / "RUNTIME-SETUP.md", profile, preflight)
+    write_runtime_json(out_dir / "environment-summary.json", preflight)
+
+    agent_config = {}
+    if execute_app and provider and model:
+        agent_config = {
+            "runner": "pi",
+            "provider": provider,
+            "model": model,
+            "max_turns": max_agent_turns,
+            "pi_config_dir": str(pi_config_dir) if pi_config_dir else None,
+            "auth_env_keys": sorted((agent_env or {}).keys()),
+        }
     profile = replace(
         profile,
-        verification={**profile.verification, "execute_app": execute_app},
+        verification={
+            **profile.verification,
+            "execute_app": execute_app,
+            "allow_inferred_runtime": allow_inferred_runtime,
+            "preflight": preflight,
+            "agent": {**dict(profile.verification.get("agent") or {}), **agent_config},
+        },
     )
     findings = _load_merged_findings(triage_file)
     if finding_ids:
         wanted = set(finding_ids)
         findings = [f for f in findings if f.id in wanted]
 
-    out_dir = results_dir or triage_file.parent / "runtime"
-    out_dir.mkdir(parents=True, exist_ok=True)
     write_runtime_json(out_dir / "runtime-profile.json", profile)
     write_runtime_json(out_dir / "input-findings.json", [f.to_dict() for f in findings])
 
@@ -76,6 +114,7 @@ def run_verify_repo(
         "repo": str(repo),
         "triage_path": str(triage_file),
         "profile": profile.to_dict(),
+        "environment": preflight,
         "counts": _counts(verdicts),
         "elapsed_s": elapsed,
         "verdicts": [v.to_dict() for v in verdicts],
@@ -166,9 +205,157 @@ def _summary_status(verdicts: list[RuntimeVerdict], *, execute_app: bool) -> str
         return "runtime_findings_confirmed"
     if not execute_app:
         return "completed_static_only"
-    if any(v.status in {"blocked", "inconclusive_runtime"} for v in verdicts):
+    if any(v.status in {"blocked", "inconclusive_runtime", "unsafe_to_test"} for v in verdicts):
         return "completed_with_unverified"
     return "completed"
+
+
+def _environment_preflight(
+    profile: AppRuntimeProfile,
+    *,
+    execute_app: bool,
+    allow_inferred_runtime: bool,
+    provider: str | None,
+    model: str | None,
+    max_agent_turns: int,
+) -> dict[str, Any]:
+    required = required_env_names(profile)
+    missing = [name for name in required if not os.environ.get(name)]
+    issues: list[str] = []
+    warnings: list[str] = []
+    backend = str(
+        profile.environment.get("sandbox")
+        or profile.environment.get("backend")
+        or os.environ.get("PITHOS_RUNTIME_SANDBOX_BACKEND")
+        or "docker"
+    )
+    if execute_app and backend not in {"docker", "subprocess"}:
+        issues.append(f"unsupported runtime sandbox backend: {backend}")
+    if execute_app and backend == "docker" and not shutil.which("docker"):
+        issues.append("Docker runtime sandbox requested but docker is not installed")
+    if execute_app and backend == "subprocess":
+        warnings.append("subprocess runtime backend is for local tests only and is not isolated")
+    if execute_app and profile.inferred and not allow_inferred_runtime:
+        issues.append(
+            "live verification requires an explicit .pithos/runtime.yaml profile "
+            "or --allow-inferred-runtime"
+        )
+    if execute_app and missing:
+        issues.append("required environment variables are missing")
+    if execute_app and profile.env_files:
+        issues.append(
+            "env_files are not supported for live verification; export required env vars explicitly"
+        )
+    profile_agent = dict(profile.verification.get("agent") or {})
+    has_agent_command = bool(
+        profile.verification.get("agent_command") or profile_agent.get("command")
+    )
+    if execute_app and not (provider and model) and not has_agent_command:
+        issues.append("live verification-agent runs require provider and model configuration")
+    if execute_app and not profile.install_command:
+        warnings.append("no install/update command declared")
+    if execute_app and not profile.start_command:
+        warnings.append(
+            "no start command declared; the verification agent must use tests/scripts only"
+        )
+    if execute_app and not profile.healthcheck_url:
+        warnings.append("no healthcheck URL declared")
+    return {
+        "execute_app": execute_app,
+        "ready": execute_app and not issues,
+        "inferred_profile": profile.inferred,
+        "profile_path": str(profile.profile_path) if profile.profile_path else None,
+        "required_env": required,
+        "missing_env": missing,
+        "env_files": profile.env_files,
+        "issues": issues,
+        "warnings": warnings,
+        "install": profile.install_command,
+        "start": profile.start_command,
+        "healthcheck": profile.healthcheck_url,
+        "sandbox_backend": backend,
+        "terminals": profile.terminals,
+        "services": sorted(profile.services.keys()),
+        "mocks": sorted(profile.mocks.keys()),
+        "personas": sorted(profile.personas.keys()),
+        "agent": {
+            "configured": bool(provider and model) or has_agent_command,
+            "provider": provider,
+            "model": model,
+            "max_turns": max_agent_turns,
+            "command": bool(has_agent_command),
+        },
+    }
+
+
+def _write_setup_guide(path: Path, profile: AppRuntimeProfile, preflight: dict[str, Any]) -> None:
+    lines = [
+        "# Runtime Verification Setup",
+        "",
+        "PITHOS did not start live verification because the runtime environment is not ready.",
+        "",
+        "## Required Actions",
+        "",
+    ]
+    if preflight["issues"]:
+        lines.extend(f"- {issue}" for issue in preflight["issues"])
+    else:
+        lines.append("- Review the warnings below before enabling live verification.")
+    if preflight["missing_env"]:
+        lines += ["", "## Missing Environment Variables", ""]
+        lines.extend(f"- `{name}`" for name in preflight["missing_env"])
+        lines += [
+            "",
+            "Define these in the shell, CI secret store, or Cursor-style environment secrets.",
+            "Do not commit secret values to the target repository.",
+        ]
+    if preflight["env_files"]:
+        lines += [
+            "",
+            "## Unsupported Env Files",
+            "",
+            "Live verification does not load env files. Remove these entries and export the "
+            "required variables explicitly:",
+        ]
+        lines.extend(f"- `{name}`" for name in preflight["env_files"])
+    if profile.inferred:
+        lines += [
+            "",
+            "## Runtime Profile",
+            "",
+            "Add `.pithos/runtime.yaml` to the target repo or pass `--runtime-profile`.",
+            "The profile should declare install/start/healthcheck commands, required env vars, "
+            "personas, mocks, and safe services for verification.",
+        ]
+    if preflight["warnings"]:
+        lines += ["", "## Warnings", ""]
+        lines.extend(f"- {warning}" for warning in preflight["warnings"])
+    lines += [
+        "",
+        "## Example",
+        "",
+        "```yaml",
+        "environment:",
+        "  sandbox: docker",
+        "  install: pnpm install",
+        "  start: pnpm dev --hostname 0.0.0.0",
+        "  healthcheck: http://127.0.0.1:3000/",
+        "required_env:",
+        "  - PITHOS_ATTACKER_TOKEN",
+        "  - PITHOS_VICTIM_TOKEN",
+        "personas:",
+        "  attacker:",
+        "    auth_header_env: PITHOS_ATTACKER_TOKEN",
+        "  victim:",
+        "    auth_header_env: PITHOS_VICTIM_TOKEN",
+        "mocks:",
+        "  stripe: true",
+        "verification:",
+        "  execute_app: true",
+        "```",
+        "",
+    ]
+    path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def _write_run_markdown(path: Path, summary: dict[str, Any]) -> None:
@@ -179,6 +366,7 @@ def _write_run_markdown(path: Path, summary: dict[str, Any]) -> None:
         f"- Repo: `{summary['repo']}`",
         f"- Triage: `{summary['triage_path']}`",
         f"- Elapsed: {summary['elapsed_s']:.1f}s",
+        f"- Environment ready: `{summary['environment']['ready']}`",
         "",
         "## Counts",
         "",

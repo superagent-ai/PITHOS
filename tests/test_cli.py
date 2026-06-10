@@ -4,6 +4,8 @@
 
 from types import SimpleNamespace
 
+import yaml
+
 from pithos import cli
 
 
@@ -58,6 +60,7 @@ def test_run_orchestrates_scan_then_verify(tmp_path, monkeypatch):
     def fake_verify(**kwargs):
         assert kwargs["triage_path"] == triage_dir / "TRIAGE.json"
         assert kwargs["results_dir"] == triage_dir / "verify"
+        assert kwargs["execute_app"] is False
         return VerifyResult()
 
     monkeypatch.setattr(cli, "_resolve_agent_env", lambda provider, pi_config_dir=None: ({}, None))
@@ -132,6 +135,110 @@ def test_run_can_disable_advisories(tmp_path, monkeypatch):
     )
 
     assert rc == 0
+
+
+def test_run_passes_live_verification_flags(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    profile = tmp_path / "runtime.yaml"
+    profile.write_text("verification:\n  execute_app: true\n")
+    triage_dir = tmp_path / "results" / "repo" / "ts"
+    triage_dir.mkdir(parents=True)
+    (triage_dir / "TRIAGE.json").write_text('{"findings":[]}\n')
+
+    class Source:
+        original = str(repo)
+        path = repo
+        cloned = False
+        auth_used = False
+        ref = None
+
+    class ScanResult:
+        status = "completed"
+        findings = []
+        triage = {"findings": []}
+        out_dir = triage_dir
+        errors = []
+        advisory_report = SimpleNamespace(advisories=[], status="completed")
+
+    class VerifyResult:
+        status = "completed"
+
+    async def fake_scan(**kwargs):
+        return ScanResult()
+
+    def fake_verify(**kwargs):
+        assert kwargs["execute_app"] is True
+        assert kwargs["profile_path"] == profile
+        assert kwargs["finding_ids"] == ["F001", "F002"]
+        assert kwargs["allow_inferred_runtime"] is True
+        assert kwargs["provider"] == "anthropic"
+        assert kwargs["model"] == "claude-sonnet-4-5"
+        assert kwargs["max_agent_turns"] == 7
+        return VerifyResult()
+
+    monkeypatch.setattr(cli, "_resolve_agent_env", lambda provider, pi_config_dir=None: ({}, None))
+    monkeypatch.setattr(cli, "_provider_auth_status", lambda provider, pi_config_dir=None: True)
+    monkeypatch.setattr(cli, "resolve_repo_source", lambda *a, **k: Source())
+    monkeypatch.setattr(cli, "run_repo_static", fake_scan)
+    monkeypatch.setattr(cli, "run_verify_repo", fake_verify)
+
+    rc = cli.main(
+        [
+            "run",
+            str(repo),
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4-5",
+            "--execute-app",
+            "--allow-inferred-runtime",
+            "--runtime-profile",
+            str(profile),
+            "--finding-id",
+            "F001",
+            "--finding-id",
+            "F002",
+            "--verify-max-turns",
+            "7",
+        ]
+    )
+
+    assert rc == 0
+
+
+def test_runtime_init_dry_run_prints_template(tmp_path, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "package.json").write_text(
+        '{"packageManager":"pnpm@11.4.0","scripts":{"dev":"next dev"}}\n'
+    )
+    (repo / ".env.example").write_text("SUPABASE_URL=https://example.supabase.co\n")
+
+    rc = cli.main(["runtime", "init", str(repo), "--dry-run"])
+    out = capsys.readouterr().out
+    data = yaml.safe_load(out.split("---\n", 1)[-1] if "---\n" in out else out)
+
+    assert rc == 0
+    assert data["environment"]["install"] == "pnpm install --frozen-lockfile"
+    assert "SUPABASE_URL" in data["required_env"]
+    assert not (repo / ".pithos" / "runtime.yaml").exists()
+
+
+def test_runtime_init_writes_profile_and_refuses_overwrite(tmp_path, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "package.json").write_text("{}\n")
+
+    rc = cli.main(["runtime", "init", str(repo)])
+
+    assert rc == 0
+    assert (repo / ".pithos" / "runtime.yaml").exists()
+
+    rc = cli.main(["runtime", "init", str(repo)])
+
+    assert rc == 1
+    assert "already exists" in capsys.readouterr().err
 
 
 def test_doctor_reports_optional_integrations(monkeypatch, capsys):

@@ -9,17 +9,22 @@ lacks required services, personas, or safe mocks.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 import time
 import urllib.request
 from pathlib import Path
 from typing import Protocol
 
+from . import agent_image, docker_ops, sandbox as agent_sandbox
+from .agent import parse_xml_tag, run_agent
 from .runtime_artifacts import (
     RUNTIME_BLOCKED,
     RUNTIME_CONFIRMED,
     RUNTIME_INCONCLUSIVE,
     RUNTIME_NOT_REPRODUCED,
+    RUNTIME_UNSAFE,
     ProbeArtifact,
     RuntimeFinding,
     RuntimeVerdict,
@@ -56,6 +61,8 @@ def select_plugin(profile: AppRuntimeProfile, finding: RuntimeFinding) -> Verifi
         return SqlRlsVerifier(profile)
     if any(word in text for word in ("rls", "policy", "tenant", "billing", "credit_balance")):
         return SqlRlsVerifier(profile)
+    if profile.verification.get("execute_app"):
+        return LiveAgentVerifier(profile)
     return HttpApiVerifier(profile)
 
 
@@ -752,6 +759,270 @@ class MediaProcessingVerifier(SourceOracleVerifier):
         )
 
 
+class LiveAgentVerifier:
+    name = "live_agent"
+
+    def __init__(self, profile: AppRuntimeProfile):
+        self.profile = profile
+
+    def make_plan(self, finding: RuntimeFinding) -> VerificationPlan:
+        return VerificationPlan(
+            finding_id=finding.id,
+            plugin=self.name,
+            objective=(
+                "Use a constrained verification agent in a disposable runtime workspace "
+                "to reproduce or disprove the finding against the live project."
+            ),
+            preconditions=[
+                "Live verification was explicitly enabled.",
+                "Runtime profile preflight completed successfully.",
+                "The agent may run the project only in the copied sandbox workspace.",
+                "External side effects require declared mocks or staging targets.",
+            ],
+            probe={
+                "kind": "agent_led_live_verification",
+                "install": self.profile.install_command,
+                "start": self.profile.start_command,
+                "healthcheck": self.profile.healthcheck_url,
+            },
+            oracle={
+                "confirmed_runtime": "The agent reproduced the unsafe behavior with live evidence.",
+                "not_reproduced": "The live system rejected or prevented the unsafe behavior.",
+                "inconclusive_runtime": "The agent could not reach a reliable runtime conclusion.",
+                "unsafe_to_test": "The required reproduction would touch undeclared external side effects.",
+            },
+        )
+
+    def verify(self, finding: RuntimeFinding, out_dir: Path) -> RuntimeVerdict:
+        start = time.time()
+        finding_dir = out_dir / finding.id
+        finding_dir.mkdir(parents=True, exist_ok=True)
+        plan = self.make_plan(finding)
+        write_runtime_json(finding_dir / "plan.json", plan)
+        probe = ProbeArtifact(
+            finding_id=finding.id,
+            plugin=self.name,
+            kind="agent_led_live_verification",
+            content="Verification agent derives safe reproduction steps from the finding and repo.",
+            expected_vulnerable_signal=str(plan.oracle["confirmed_runtime"]),
+            expected_safe_signal=str(plan.oracle["not_reproduced"]),
+        )
+        write_runtime_json(finding_dir / "probe.json", probe)
+
+        if not self.profile.verification.get("execute_app"):
+            verdict = self._blocked(finding, plan, "app execution not enabled")
+        elif not self.profile.verification.get("preflight", {}).get("ready"):
+            verdict = self._blocked(
+                finding,
+                plan,
+                "runtime environment preflight failed; see verify/RUNTIME-SETUP.md",
+            )
+        elif _unsafe_without_mock(self.profile, finding):
+            verdict = RuntimeVerdict(
+                finding_id=finding.id,
+                title=finding.title,
+                plugin=self.name,
+                status=RUNTIME_UNSAFE,
+                confidence="medium",
+                evidence=[
+                    "The finding appears to require an external or destructive side effect.",
+                    "The runtime profile does not declare a safe mock or staging target for that effect.",
+                ],
+                plan=plan.to_dict(),
+            )
+        else:
+            try:
+                verdict = self._run_live_agent(finding, finding_dir, plan)
+            except Exception as e:
+                verdict = RuntimeVerdict(
+                    finding_id=finding.id,
+                    title=finding.title,
+                    plugin=self.name,
+                    status=RUNTIME_BLOCKED,
+                    confidence="low",
+                    evidence=["Could not run the live verification agent safely."],
+                    error=f"{type(e).__name__}: {e}",
+                    plan=plan.to_dict(),
+                )
+
+        verdict.timings[self.name] = time.time() - start
+        write_runtime_json(finding_dir / "verdict.json", verdict)
+        _write_verdict_markdown(finding_dir / "VERDICT.md", verdict)
+        return verdict
+
+    def _run_live_agent(
+        self, finding: RuntimeFinding, finding_dir: Path, plan: VerificationPlan
+    ) -> RuntimeVerdict:
+        agent_cfg = dict(self.profile.verification.get("agent") or {})
+        command = self.profile.verification.get("agent_command") or agent_cfg.get("command")
+        if command:
+            return self._run_agent_command(str(command), finding, finding_dir, plan)
+        if agent_cfg.get("runner") == "pi":
+            return self._run_pi_agent(agent_cfg, finding, finding_dir, plan)
+        return self._blocked(
+            finding,
+            plan,
+            "no verification agent configured; pass --execute-app through pithos run or set verification.agent_command",
+        )
+
+    def _run_agent_command(
+        self,
+        command: str,
+        finding: RuntimeFinding,
+        finding_dir: Path,
+        plan: VerificationPlan,
+    ) -> RuntimeVerdict:
+        with EphemeralAppSandbox(self.profile, finding_dir) as app:
+            assert app.repo_copy is not None
+            agent_dir = app.repo_copy / ".pithos-live-verification"
+            agent_dir.mkdir(parents=True, exist_ok=True)
+            finding_path = agent_dir / "finding.json"
+            output_path = agent_dir / "verdict.json"
+            finding_path.write_text(
+                json.dumps(finding.to_dict(), indent=2) + "\n", encoding="utf-8"
+            )
+            if app.backend == "docker":
+                env_paths = {
+                    "PITHOS_FINDING_JSON": "/work/repo/.pithos-live-verification/finding.json",
+                    "PITHOS_VERDICT_JSON": "/work/repo/.pithos-live-verification/verdict.json",
+                    "PITHOS_ARTIFACTS_DIR": "/work/repo/.pithos-live-verification",
+                }
+            else:
+                env_paths = {
+                    "PITHOS_FINDING_JSON": str(finding_path),
+                    "PITHOS_VERDICT_JSON": str(output_path),
+                    "PITHOS_ARTIFACTS_DIR": str(agent_dir),
+                }
+            setup_results = app.prepare(build=bool(self.profile.build_command), seed=True)
+            app.start_services()
+            app.start_terminals()
+            if self.profile.start_command:
+                app.start(name="app")
+                if self.profile.healthcheck_url and not app.wait_healthcheck(timeout=60):
+                    raise RuntimeError("healthcheck did not become ready")
+            result = app.run(
+                command,
+                timeout=int(self.profile.verification.get("agent_timeout_s") or 900),
+                extra_env=env_paths,
+            )
+            write_runtime_json(
+                finding_dir / "agent-command.json",
+                {
+                    "command": command,
+                    "setup": [r.to_dict() for r in setup_results],
+                    "result": result.to_dict(),
+                },
+            )
+            payload = (
+                output_path.read_text(encoding="utf-8") if output_path.exists() else result.stdout
+            )
+        verdict_data = _extract_verdict_payload(payload)
+        if not verdict_data:
+            return RuntimeVerdict(
+                finding_id=finding.id,
+                title=finding.title,
+                plugin=self.name,
+                status=RUNTIME_INCONCLUSIVE,
+                confidence="low",
+                evidence=[
+                    "Verification command completed but did not emit a valid RuntimeVerdict JSON payload.",
+                    result.stdout[:1000],
+                ],
+                plan=plan.to_dict(),
+            )
+        return _verdict_from_payload(finding, plan, verdict_data, plugin=self.name)
+
+    def _run_pi_agent(
+        self,
+        agent_cfg: dict[str, object],
+        finding: RuntimeFinding,
+        finding_dir: Path,
+        plan: VerificationPlan,
+    ) -> RuntimeVerdict:
+        provider = str(agent_cfg.get("provider") or "")
+        model = str(agent_cfg.get("model") or "")
+        if not provider or not model:
+            return self._blocked(finding, plan, "verification agent provider/model is missing")
+        with EphemeralAppSandbox(self.profile, finding_dir) as app:
+            assert app.repo_copy is not None
+            mounts = agent_sandbox.provider_mounts(
+                Path(str(agent_cfg["pi_config_dir"])) if agent_cfg.get("pi_config_dir") else None
+            )
+            mounts += [
+                (str(app.repo_copy), "/work/repo", "rw"),
+                (str(finding_dir), "/work/artifacts", "rw"),
+            ]
+            container_name = f"pithos-live-{finding.id.lower()}-{int(time.time())}"
+            network = self.profile.environment.get("network")
+            if not isinstance(network, str):
+                network = agent_sandbox.network()
+            image = agent_image.ensure_base()
+            container = docker_ops.run(
+                image,
+                name=container_name,
+                runtime=agent_sandbox.runtime(),
+                network=network,
+                memory="4g",
+                env={**agent_sandbox.container_env({}), **app.verification_env()},
+                mounts=mounts,
+            )
+            try:
+                transcript = finding_dir / "live-agent-transcript.jsonl"
+                result = asyncio.run(
+                    run_agent(
+                        _live_agent_prompt(self.profile, finding),
+                        container=container,
+                        max_turns=int(agent_cfg.get("max_turns") or 25),
+                        provider=provider,
+                        model=model,
+                        transcript_path=str(transcript),
+                        progress_prefix=f"[verify {finding.id}]",
+                        tools=["read", "bash"],
+                        system_prompt=_live_agent_system_prompt(),
+                    )
+                )
+            finally:
+                docker_ops.rm(container)
+        output = result.find_tagged_message("runtime_verdict_json")
+        (finding_dir / "live-agent-output.txt").write_text(
+            result.last_assistant_message or output,
+            encoding="utf-8",
+        )
+        verdict_data = _extract_verdict_payload(output)
+        if not verdict_data:
+            return RuntimeVerdict(
+                finding_id=finding.id,
+                title=finding.title,
+                plugin=self.name,
+                status=RUNTIME_INCONCLUSIVE,
+                confidence="low",
+                evidence=[
+                    "Verification agent did not emit a valid <runtime_verdict_json> payload.",
+                    result.error or "No agent transport error was reported.",
+                ],
+                error=result.error,
+                artifacts={"transcript": str(finding_dir / "live-agent-transcript.jsonl")},
+                plan=plan.to_dict(),
+            )
+        verdict = _verdict_from_payload(finding, plan, verdict_data, plugin=self.name)
+        verdict.artifacts["transcript"] = str(finding_dir / "live-agent-transcript.jsonl")
+        return verdict
+
+    def _blocked(
+        self, finding: RuntimeFinding, plan: VerificationPlan, reason: str
+    ) -> RuntimeVerdict:
+        return RuntimeVerdict(
+            finding_id=finding.id,
+            title=finding.title,
+            plugin=self.name,
+            status=RUNTIME_BLOCKED,
+            confidence="low",
+            evidence=[reason],
+            error=reason,
+            plan=plan.to_dict(),
+        )
+
+
 class HttpApiVerifier:
     name = "http_api"
 
@@ -926,3 +1197,139 @@ def _route_from_files(files: list[str]) -> str | None:
             )
             return route.replace("[", ":").replace("]", "")
     return None
+
+
+def _unsafe_without_mock(profile: AppRuntimeProfile, finding: RuntimeFinding) -> bool:
+    text = " ".join(
+        [
+            finding.title,
+            finding.category,
+            finding.exploit_scenario,
+            *finding.evidence,
+            *finding.files,
+        ]
+    ).lower()
+    external_keys = {
+        "stripe": ("stripe", "billing", "charge", "payment", "payout"),
+        "email": ("email", "smtp", "sendgrid", "mailgun"),
+        "aws": ("aws", "s3", "ses", "sns", "sqs"),
+        "webhook": ("webhook", "ssrf", "callback", "outbound"),
+        "production": ("production", "prod data", "real customer"),
+    }
+    for mock_name, needles in external_keys.items():
+        if any(needle in text for needle in needles) and not profile.mocks.get(mock_name):
+            return True
+    return False
+
+
+def _extract_verdict_payload(text: str) -> dict[str, object] | None:
+    raw = parse_xml_tag(text, "runtime_verdict_json") or text.strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _verdict_from_payload(
+    finding: RuntimeFinding,
+    plan: VerificationPlan,
+    payload: dict[str, object],
+    *,
+    plugin: str,
+) -> RuntimeVerdict:
+    status = str(payload.get("status") or RUNTIME_INCONCLUSIVE)
+    confidence = str(payload.get("confidence") or "low")
+    evidence_raw = payload.get("evidence") or []
+    evidence = (
+        [str(item) for item in evidence_raw]
+        if isinstance(evidence_raw, list)
+        else [str(evidence_raw)]
+    )
+    artifacts = payload.get("artifacts") if isinstance(payload.get("artifacts"), dict) else {}
+    error = payload.get("error")
+    try:
+        return RuntimeVerdict(
+            finding_id=finding.id,
+            title=finding.title,
+            plugin=plugin,
+            status=status,
+            confidence=confidence,
+            evidence=evidence,
+            error=str(error) if error else None,
+            artifacts={str(k): str(v) for k, v in dict(artifacts or {}).items()},
+            plan=plan.to_dict(),
+        )
+    except ValueError:
+        return RuntimeVerdict(
+            finding_id=finding.id,
+            title=finding.title,
+            plugin=plugin,
+            status=RUNTIME_INCONCLUSIVE,
+            confidence="low",
+            evidence=[
+                f"Verification agent emitted invalid status: {status}",
+                *evidence,
+            ],
+            plan=plan.to_dict(),
+        )
+
+
+def _live_agent_system_prompt() -> str:
+    return """\
+You are running authorized live security verification inside a disposable PITHOS sandbox.
+
+Hard requirements:
+- Do not modify the original source checkout. Work only inside /work/repo and /work/artifacts.
+- Do not fix code, commit code, open PRs, or make unrelated changes.
+- Do not contact real third-party services, production systems, billing providers, email providers,
+  cloud storage, webhook targets, or customer data unless the runtime profile explicitly declares a
+  safe mock or staging target.
+- Prefer local tests, scripts, seeded data, local services, and loopback targets.
+- If reproduction would be destructive or external, return unsafe_to_test.
+- Output exactly one <runtime_verdict_json>...</runtime_verdict_json> object.
+"""
+
+
+def _live_agent_prompt(profile: AppRuntimeProfile, finding: RuntimeFinding) -> str:
+    profile_summary = {
+        "install": profile.install_command,
+        "build": profile.build_command,
+        "start": profile.start_command,
+        "healthcheck": profile.healthcheck_url,
+        "seed": profile.seed_command,
+        "required_env": profile.required_env,
+        "services": profile.services,
+        "terminals": profile.terminals,
+        "personas": profile.personas,
+        "mocks": profile.mocks,
+    }
+    return f"""\
+Verify this PITHOS finding against the live project mounted at /work/repo.
+
+Finding:
+{json.dumps(finding.to_dict(), indent=2)}
+
+Runtime profile:
+{json.dumps(profile_summary, indent=2)}
+
+Use the repo's own tests, scripts, commands, app startup, database clients, workers, queues,
+browser-like requests, or local mocks as appropriate. You decide the reproduction workflow.
+
+Write any supporting evidence under /work/artifacts. Return only:
+<runtime_verdict_json>
+{{
+  "status": "confirmed_runtime|not_reproduced|inconclusive_runtime|blocked|unsafe_to_test",
+  "confidence": "high|medium|low",
+  "evidence": [
+    "what you ran",
+    "what live signal you observed",
+    "why that confirms, disproves, or blocks the finding"
+  ],
+  "artifacts": {{}}
+}}
+</runtime_verdict_json>
+"""
