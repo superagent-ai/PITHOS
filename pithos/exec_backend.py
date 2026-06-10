@@ -12,6 +12,7 @@ from typing import Protocol
 
 from . import agent_image, docker_ops, sandbox
 from .agent import parse_xml_tag, run_agent, run_agent_process
+from .events import NULL_EVENT_SINK, EventSinkLike
 
 REPO_MOUNT = "/repo"
 DEFAULT_STATIC_TOOLS = ["read", "grep", "find", "ls"]
@@ -37,6 +38,7 @@ class ExecutionBackend(Protocol):
         system_prompt: str,
         allow_web: bool = False,
         tools: list[str] | None = None,
+        event_sink: EventSinkLike = NULL_EVENT_SINK,
     ) -> tuple[str, str | None]: ...
 
 
@@ -61,6 +63,7 @@ class DockerExecutionBackend:
         system_prompt: str,
         allow_web: bool = False,
         tools: list[str] | None = None,
+        event_sink: EventSinkLike = NULL_EVENT_SINK,
     ) -> tuple[str, str | None]:
         image = agent_image.ensure_base(with_firecrawl=allow_web)
         container = docker_ops.run(
@@ -83,6 +86,7 @@ class DockerExecutionBackend:
                 tools=_stage_tools(tools, allow_web=allow_web),
                 system_prompt=system_prompt,
                 enable_extensions=allow_web,
+                event_sink=event_sink,
             )
             return _stage_output(result, primary_tag)
         finally:
@@ -114,6 +118,7 @@ class LocalExecutionBackend:
         system_prompt: str,
         allow_web: bool = False,
         tools: list[str] | None = None,
+        event_sink: EventSinkLike = NULL_EVENT_SINK,
     ) -> tuple[str, str | None]:
         del stage_name
         with tempfile.TemporaryDirectory(prefix="pithos-static-") as tmp:
@@ -147,6 +152,7 @@ class LocalExecutionBackend:
                 tools=_stage_tools(tools, allow_web=allow_web),
                 system_prompt=_localize_repo_path(system_prompt, repo_copy),
                 enable_extensions=allow_web,
+                event_sink=event_sink,
             )
             return _stage_output(result, primary_tag)
 

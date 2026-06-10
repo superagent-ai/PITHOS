@@ -30,6 +30,7 @@ from .advisories import (
     advisory_prompt_summary,
     collect_dependency_advisories,
 )
+from .events import NULL_EVENT_SINK, EventSinkLike, artifact_data
 from .exec_backend import REPO_MOUNT, ExecutionBackend, create_execution_backend
 
 WORKDIR = "/work"
@@ -172,9 +173,23 @@ def _matches_expected_json(value: Any, expected: type | None, tag: str) -> bool:
     return True
 
 
-def _write(path: Path, content: str) -> None:
+def _write(
+    path: Path,
+    content: str,
+    *,
+    event_sink: EventSinkLike = NULL_EVENT_SINK,
+    stage: str | None = None,
+    artifact_type: str | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content.rstrip() + "\n", encoding="utf-8")
+    event_sink.emit(
+        "artifact_written", artifact_data(path, artifact_type=artifact_type), stage=stage
+    )
+
+
+def _stage_id(progress_prefix: str) -> str:
+    return progress_prefix.strip().removeprefix("[").removesuffix("]")
 
 
 def _stage_system_prompt(*, allow_web: bool = False) -> str:
@@ -401,23 +416,60 @@ async def _run_stage(
     allow_web: bool = False,
     tools: list[str] | None = None,
     backend: ExecutionBackend | None = None,
+    event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> tuple[str, str | None]:
     runner = backend or create_execution_backend("docker")
-    return await runner.run_stage(
-        prompt=prompt,
-        provider=provider,
-        model=model,
-        agent_env=agent_env,
-        repo_path=repo_path,
-        pi_config_dir=pi_config_dir,
-        stage_name=container_name,
-        transcript_path=transcript_path,
-        progress_prefix=progress_prefix,
-        primary_tag=primary_tag,
-        system_prompt=_stage_system_prompt(allow_web=allow_web),
-        allow_web=allow_web,
-        tools=tools,
+    stage = _stage_id(progress_prefix)
+    start = time.time()
+    event_sink.emit(
+        "stage_started",
+        {
+            "primary_tag": primary_tag,
+            "transcript_path": str(transcript_path),
+            "sandbox_stage_name": container_name,
+        },
+        stage=stage,
     )
+    try:
+        text, error = await runner.run_stage(
+            prompt=prompt,
+            provider=provider,
+            model=model,
+            agent_env=agent_env,
+            repo_path=repo_path,
+            pi_config_dir=pi_config_dir,
+            stage_name=container_name,
+            transcript_path=transcript_path,
+            progress_prefix=progress_prefix,
+            primary_tag=primary_tag,
+            system_prompt=_stage_system_prompt(allow_web=allow_web),
+            allow_web=allow_web,
+            tools=tools,
+            event_sink=event_sink,
+        )
+    except Exception as e:
+        event_sink.emit(
+            "stage_failed",
+            {
+                "primary_tag": primary_tag,
+                "elapsed_s": time.time() - start,
+                "error_type": type(e).__name__,
+                "error": str(e),
+            },
+            stage=stage,
+        )
+        raise
+    event_sink.emit(
+        "stage_finished",
+        {
+            "primary_tag": primary_tag,
+            "status": "completed_with_error" if error else "completed",
+            "elapsed_s": time.time() - start,
+            "error": error,
+        },
+        stage=stage,
+    )
+    return text, error
 
 
 async def run_repo_static(
@@ -433,6 +485,7 @@ async def run_repo_static(
     allow_web: bool = False,
     collect_advisories: bool = True,
     sandbox_mode: str = "docker",
+    event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> RepoRunResult:
     start = time.time()
     repo_path = repo_path.resolve()
@@ -446,8 +499,20 @@ async def run_repo_static(
     stack = _detect_stack(repo_path)
     advisory_report = collect_dependency_advisories(repo_path, enabled=collect_advisories)
     advisory_summary = advisory_prompt_summary(advisory_report)
-    _write(out_dir / "DEPENDENCY-ADVISORIES.json", json.dumps(advisory_report.to_dict(), indent=2))
-    _write(out_dir / "DEPENDENCY-ADVISORIES.md", advisory_markdown(advisory_report))
+    _write(
+        out_dir / "DEPENDENCY-ADVISORIES.json",
+        json.dumps(advisory_report.to_dict(), indent=2),
+        event_sink=event_sink,
+        stage="repo:preflight",
+        artifact_type="dependency_advisories_json",
+    )
+    _write(
+        out_dir / "DEPENDENCY-ADVISORIES.md",
+        advisory_markdown(advisory_report),
+        event_sink=event_sink,
+        stage="repo:preflight",
+        artifact_type="dependency_advisories_markdown",
+    )
     _write(
         out_dir / "preflight.json",
         json.dumps(
@@ -465,6 +530,9 @@ async def run_repo_static(
             },
             indent=2,
         ),
+        event_sink=event_sink,
+        stage="repo:preflight",
+        artifact_type="preflight",
     )
 
     threat_text, err = await _run_stage(
@@ -480,11 +548,18 @@ async def run_repo_static(
         primary_tag="threat_model_markdown",
         allow_web=allow_web,
         backend=backend,
+        event_sink=event_sink,
     )
     if err:
         errors.append(f"threat_model: {err}")
     threat_model = parse_xml_tag(threat_text, "threat_model_markdown") or threat_text
-    _write(out_dir / "THREAT_MODEL.md", threat_model)
+    _write(
+        out_dir / "THREAT_MODEL.md",
+        threat_model,
+        event_sink=event_sink,
+        stage="repo:threat",
+        artifact_type="threat_model",
+    )
 
     scan_text, err = await _run_stage(
         prompt=_scan_prompt(threat_model, max_findings, advisory_summary),
@@ -499,6 +574,7 @@ async def run_repo_static(
         primary_tag="findings_json",
         allow_web=allow_web,
         backend=backend,
+        event_sink=event_sink,
     )
     if err:
         errors.append(f"vuln_scan: {err}")
@@ -522,6 +598,7 @@ async def run_repo_static(
             allow_web=False,
             tools=[],
             backend=backend,
+            event_sink=event_sink,
         )
         repaired_value, _repaired_source = _extract_json_artifact(repair_text, "findings_json")
         if repaired_value is _MISSING or not isinstance(repaired_value, list):
@@ -535,8 +612,20 @@ async def run_repo_static(
     else:
         findings = findings_value
     findings_markdown = parse_xml_tag(scan_text, "findings_markdown") or scan_text
-    _write(out_dir / "VULN-FINDINGS.json", json.dumps(findings, indent=2))
-    _write(out_dir / "VULN-FINDINGS.md", findings_markdown)
+    _write(
+        out_dir / "VULN-FINDINGS.json",
+        json.dumps(findings, indent=2),
+        event_sink=event_sink,
+        stage="repo:scan",
+        artifact_type="findings_json",
+    )
+    _write(
+        out_dir / "VULN-FINDINGS.md",
+        findings_markdown,
+        event_sink=event_sink,
+        stage="repo:scan",
+        artifact_type="findings_markdown",
+    )
 
     triage_text, err = await _run_stage(
         prompt=_triage_prompt(threat_model, findings, votes, advisory_summary),
@@ -551,6 +640,7 @@ async def run_repo_static(
         primary_tag="triage_json",
         allow_web=allow_web,
         backend=backend,
+        event_sink=event_sink,
     )
     if err:
         errors.append(f"triage: {err}")
@@ -578,6 +668,7 @@ async def run_repo_static(
             allow_web=False,
             tools=[],
             backend=backend,
+            event_sink=event_sink,
         )
         repaired_value, _repaired_source = _extract_json_artifact(repair_text, "triage_json")
         if repaired_value is _MISSING or not isinstance(repaired_value, dict):
@@ -591,8 +682,20 @@ async def run_repo_static(
     else:
         triage = triage_value
     triage_markdown = parse_xml_tag(triage_text, "triage_markdown") or triage_text
-    _write(out_dir / "TRIAGE.json", json.dumps(triage, indent=2))
-    _write(out_dir / "TRIAGE.md", triage_markdown)
+    _write(
+        out_dir / "TRIAGE.json",
+        json.dumps(triage, indent=2),
+        event_sink=event_sink,
+        stage="repo:triage",
+        artifact_type="triage_json",
+    )
+    _write(
+        out_dir / "TRIAGE.md",
+        triage_markdown,
+        event_sink=event_sink,
+        stage="repo:triage",
+        artifact_type="triage_markdown",
+    )
 
     status = "completed" if not errors else "completed_with_errors"
     elapsed = time.time() - start
@@ -629,8 +732,20 @@ async def run_repo_static(
             "triage_markdown": "TRIAGE.md",
         },
     }
-    _write(out_dir / "run-summary.json", json.dumps(summary, indent=2))
-    _write(out_dir / "RUN.md", _run_markdown(summary))
+    _write(
+        out_dir / "run-summary.json",
+        json.dumps(summary, indent=2),
+        event_sink=event_sink,
+        stage="repo:summary",
+        artifact_type="run_summary",
+    )
+    _write(
+        out_dir / "RUN.md",
+        _run_markdown(summary),
+        event_sink=event_sink,
+        stage="repo:summary",
+        artifact_type="run_markdown",
+    )
 
     return RepoRunResult(
         repo_path=repo_path,

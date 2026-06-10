@@ -19,6 +19,7 @@ from typing import Protocol
 
 from . import agent_image, docker_ops, sandbox as agent_sandbox
 from .agent import parse_xml_tag, run_agent
+from .events import NULL_EVENT_SINK
 from .runtime_artifacts import (
     RUNTIME_BLOCKED,
     RUNTIME_CONFIRMED,
@@ -975,9 +976,10 @@ class LiveAgentVerifier:
                         provider=provider,
                         model=model,
                         transcript_path=str(transcript),
-                        progress_prefix=f"[verify {finding.id}]",
+                        progress_prefix=f"[verify:{finding.id}]",
                         tools=["read", "bash"],
                         system_prompt=_live_agent_system_prompt(),
+                        event_sink=getattr(self, "event_sink", NULL_EVENT_SINK),
                     )
                 )
             finally:

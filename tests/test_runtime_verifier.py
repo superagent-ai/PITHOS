@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit coverage for general repo runtime verification."""
 
+from io import StringIO
 import json
 import sys
 
+from pithos.events import EventSink
 from pithos.runtime_profile import load_runtime_profile
 from pithos.runtime_verifier import run_verify_repo
 
@@ -54,6 +56,30 @@ personas:
     assert profile.environment["build"]["dockerfile"] == "Dockerfile"
     assert profile.start_command.startswith("pnpm dev")
     assert profile.required_env == ["PITHOS_TOKEN"]
+
+
+def test_verify_repo_emits_runtime_events(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "package.json").write_text("{}\n")
+    results = tmp_path / "results" / "repo" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    (results / "TRIAGE.json").write_text(json.dumps({"findings": []}))
+
+    stream = StringIO()
+    sink = EventSink(stream, run_id="run-1")
+
+    result = run_verify_repo(triage_path=results, event_sink=sink)
+
+    events = [json.loads(line) for line in stream.getvalue().splitlines()]
+    assert result.status == "completed_static_only"
+    assert events[0]["type"] == "runtime_verification_started"
+    assert any(
+        event["type"] == "artifact_written" and event["data"]["artifact_type"] == "runtime_summary"
+        for event in events
+    )
+    assert events[-1]["type"] == "runtime_verification_finished"
 
 
 def test_verify_repo_confirms_landing_style_sql_findings(tmp_path):

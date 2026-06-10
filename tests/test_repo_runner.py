@@ -3,9 +3,11 @@
 """Unit coverage for the autonomous no-patch repo runner."""
 
 import asyncio
+from io import StringIO
 import json
 
 from pithos import repo_runner
+from pithos.events import EventSink
 
 
 def test_extract_json_accepts_fenced_payload():
@@ -42,9 +44,13 @@ Triage result:
 
 
 def test_run_stage_returns_assistant_text_when_tag_missing(tmp_path):
+    stream = StringIO()
+    sink = EventSink(stream, run_id="run-1")
+
     class FakeBackend:
         async def run_stage(self, **kwargs):
             assert kwargs["provider"] == "openai"
+            assert kwargs["event_sink"] is sink
             return '[{"id":"F001","title":"x"}]', None
 
     text, error = asyncio.run(
@@ -60,11 +66,15 @@ def test_run_stage_returns_assistant_text_when_tag_missing(tmp_path):
             progress_prefix="[repo:scan]",
             primary_tag="findings_json",
             backend=FakeBackend(),
+            event_sink=sink,
         )
     )
 
     assert text == '[{"id":"F001","title":"x"}]'
     assert error is None
+    events = [json.loads(line) for line in stream.getvalue().splitlines()]
+    assert [event["type"] for event in events] == ["stage_started", "stage_finished"]
+    assert events[0]["stage"] == "repo:scan"
 
 
 def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkeypatch):
@@ -101,6 +111,8 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
         raise AssertionError(prefix)
 
     monkeypatch.setattr(repo_runner, "_run_stage", fake_stage)
+    stream = StringIO()
+    sink = EventSink(stream, run_id="run-1")
 
     result = asyncio.run(
         repo_runner.run_repo_static(
@@ -114,6 +126,7 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
             results_dir=tmp_path / "results",
             votes=2,
             max_findings=4,
+            event_sink=sink,
         )
     )
 
@@ -128,6 +141,10 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     summary = json.loads((result.out_dir / "run-summary.json").read_text())
     assert summary["advisories"]["enabled"] is True
     assert summary["artifacts"]["dependency_advisories_json"] == "DEPENDENCY-ADVISORIES.json"
+    events = [json.loads(line) for line in stream.getvalue().splitlines()]
+    artifacts = [event for event in events if event["type"] == "artifact_written"]
+    assert any(event["data"]["name"] == "VULN-FINDINGS.json" for event in artifacts)
+    assert any(event["data"]["artifact_type"] == "run_summary" for event in artifacts)
     assert not (repo / "THREAT_MODEL.md").exists()
     assert not (repo / "TRIAGE.json").exists()
 
