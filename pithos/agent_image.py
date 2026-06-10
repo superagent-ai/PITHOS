@@ -60,6 +60,7 @@ def _base_dockerfile() -> str:
             curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \\
             apt-get install -y --no-install-recommends nodejs && \\
             rm -rf /var/lib/apt/lists/* && \\
+            corepack enable && \\
             npm install -g --ignore-scripts \\
                 @earendil-works/pi-coding-agent@{PI_VERSION}
         WORKDIR /work

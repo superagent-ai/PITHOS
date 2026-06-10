@@ -53,6 +53,9 @@ class RepoRunResult:
     elapsed_s: float
 
 
+_MISSING = object()
+
+
 def _safe_repo_name(path: Path) -> str:
     name = path.name or "repo"
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", name).strip("-") or "repo"
@@ -104,9 +107,25 @@ def _detect_stack(repo: Path) -> dict[str, Any]:
 
 
 def _extract_json(text: str, tag: str, default: Any) -> Any:
+    value, _source = _extract_json_artifact(text, tag)
+    return default if value is _MISSING else value
+
+
+def _extract_json_artifact(text: str, tag: str) -> tuple[Any, str | None]:
+    expected = _expected_json_shape(tag)
     raw = parse_xml_tag(text, tag)
-    if not raw:
-        return default
+    if raw:
+        value = _loads_jsonish(raw)
+        if value is not _MISSING and _matches_expected_json(value, expected, tag):
+            return value, "xml"
+
+    for value, source in _json_candidates(text):
+        if _matches_expected_json(value, expected, tag):
+            return value, source
+    return _MISSING, None
+
+
+def _loads_jsonish(raw: str) -> Any:
     raw = raw.strip()
     # Allow fenced JSON if the model includes it despite the prompt.
     if raw.startswith("```"):
@@ -115,7 +134,44 @@ def _extract_json(text: str, tag: str, default: Any) -> Any:
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
-        return default
+        return _MISSING
+
+
+def _json_candidates(text: str) -> list[tuple[Any, str]]:
+    candidates: list[tuple[Any, str]] = []
+    for match in re.finditer(r"```(?:json)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE):
+        value = _loads_jsonish(match.group(1))
+        if value is not _MISSING:
+            candidates.append((value, "fenced_json"))
+
+    decoder = json.JSONDecoder()
+    for idx, char in enumerate(text):
+        if char not in "[{":
+            continue
+        try:
+            value, _end = decoder.raw_decode(text[idx:])
+        except json.JSONDecodeError:
+            continue
+        candidates.append((value, "inline_json"))
+    return candidates
+
+
+def _expected_json_shape(tag: str) -> type | None:
+    if tag == "findings_json":
+        return list
+    if tag == "triage_json":
+        return dict
+    return None
+
+
+def _matches_expected_json(value: Any, expected: type | None, tag: str) -> bool:
+    if expected is not None and not isinstance(value, expected):
+        return False
+    if tag == "findings_json":
+        return all(isinstance(item, dict) for item in value)
+    if tag == "triage_json":
+        return isinstance(value.get("findings"), list)
+    return True
 
 
 def _write(path: Path, content: str) -> None:
@@ -221,6 +277,8 @@ Return only:
 <findings_markdown>
 ...human-readable markdown...
 </findings_markdown>
+
+The <findings_json> tag is mandatory. If there are no candidate findings, return [] inside it.
 """
 
 
@@ -270,7 +328,64 @@ Return only:
 <triage_markdown>
 ...human-readable markdown...
 </triage_markdown>
+
+The <triage_json> tag is mandatory. If there are no findings, return
+{{ "findings": [], "summary": {{ "confirmed": 0, "inconclusive": 0, "false_positive": 0 }} }}.
 """
+
+
+def _repair_prompt(tag: str, previous_text: str, context: dict[str, Any] | None = None) -> str:
+    context_text = json.dumps(context or {}, indent=2)
+    if tag == "findings_json":
+        return f"""\
+The previous static vulnerability scan did not emit the required machine-readable artifact.
+Reformat the previous answer into the exact artifacts below. Use only the previous answer and
+context; do not invent findings that were not stated. If no concrete finding was stated, return [].
+
+Context:
+<context_json>
+{context_text}
+</context_json>
+
+Previous answer:
+<previous_answer>
+{previous_text}
+</previous_answer>
+
+Return only:
+<findings_json>
+[ ... JSON array of findings ... ]
+</findings_json>
+<findings_markdown>
+...human-readable markdown summary...
+</findings_markdown>
+"""
+    if tag == "triage_json":
+        return f"""\
+The previous static triage did not emit the required machine-readable artifact.
+Reformat the previous answer into the exact artifacts below. Use only the previous answer,
+candidate findings, and context; do not invent verdicts that were not stated. If the previous
+answer does not clearly triage a finding, mark it inconclusive.
+
+Context:
+<context_json>
+{context_text}
+</context_json>
+
+Previous answer:
+<previous_answer>
+{previous_text}
+</previous_answer>
+
+Return only:
+<triage_json>
+{{ "findings": [ ... ], "summary": {{ ... }} }}
+</triage_json>
+<triage_markdown>
+...human-readable markdown summary...
+</triage_markdown>
+"""
+    raise ValueError(f"unsupported repair tag: {tag}")
 
 
 async def _run_stage(
@@ -287,6 +402,7 @@ async def _run_stage(
     progress_prefix: str,
     primary_tag: str,
     allow_web: bool = False,
+    tools: list[str] | None = None,
 ) -> tuple[str, str | None]:
     image = agent_image.ensure_base(with_firecrawl=allow_web)
     container = docker_ops.run(
@@ -299,9 +415,9 @@ async def _run_stage(
         mounts=[(str(repo_path), REPO_MOUNT), *sandbox.provider_mounts(pi_config_dir)],
     )
     try:
-        tools = ["read", "grep", "find", "ls"]
-        if allow_web:
-            tools += ["firecrawl_search", "firecrawl_scrape"]
+        stage_tools = tools if tools is not None else ["read", "grep", "find", "ls"]
+        if allow_web and tools is None:
+            stage_tools += ["firecrawl_search", "firecrawl_scrape"]
         result = await run_agent(
             prompt,
             container=container,
@@ -310,20 +426,16 @@ async def _run_stage(
             model=model,
             transcript_path=str(transcript_path),
             progress_prefix=progress_prefix,
-            tools=tools,
+            tools=stage_tools,
             system_prompt=_stage_system_prompt(allow_web=allow_web),
             enable_extensions=allow_web,
         )
         text = result.find_tagged_message(primary_tag)
-        error = result.error
         if not parse_xml_tag(text, primary_tag):
-            terminal_type = (
-                result.result_message.get("type")
-                if isinstance(result.result_message, dict)
-                else "unknown"
-            )
-            missing = f"missing <{primary_tag}> artifact before {terminal_type}"
-            error = f"{error}; {missing}" if error else missing
+            assistant_text = getattr(result, "assistant_text", "")
+            if assistant_text:
+                text = assistant_text
+        error = result.error
         return text, error
     finally:
         docker_ops.rm(container)
@@ -409,9 +521,38 @@ async def run_repo_static(
     )
     if err:
         errors.append(f"vuln_scan: {err}")
-    findings = _extract_json(scan_text, "findings_json", [])
-    if not isinstance(findings, list):
-        findings = []
+    findings_value, _findings_source = _extract_json_artifact(scan_text, "findings_json")
+    if findings_value is _MISSING or not isinstance(findings_value, list):
+        repair_text, repair_err = await _run_stage(
+            prompt=_repair_prompt(
+                "findings_json",
+                scan_text,
+                {"max_findings": max_findings, "threat_model": threat_model[:4000]},
+            ),
+            provider=provider,
+            model=model,
+            agent_env=agent_env,
+            repo_path=repo_path,
+            pi_config_dir=pi_config_dir,
+            container_name=f"repo_{_safe_repo_name(repo_path)}_scan_repair",
+            transcript_path=out_dir / "vuln_scan_repair_transcript.jsonl",
+            max_turns=min(max_turns, 10),
+            progress_prefix="[repo:scan:repair]",
+            primary_tag="findings_json",
+            allow_web=False,
+            tools=[],
+        )
+        repaired_value, _repaired_source = _extract_json_artifact(repair_text, "findings_json")
+        if repaired_value is _MISSING or not isinstance(repaired_value, list):
+            if repair_err:
+                errors.append(f"vuln_scan_repair: {repair_err}")
+            errors.append("vuln_scan: missing or invalid <findings_json> artifact")
+            findings = []
+        else:
+            scan_text = repair_text
+            findings = repaired_value
+    else:
+        findings = findings_value
     findings_markdown = parse_xml_tag(scan_text, "findings_markdown") or scan_text
     _write(out_dir / "VULN-FINDINGS.json", json.dumps(findings, indent=2))
     _write(out_dir / "VULN-FINDINGS.md", findings_markdown)
@@ -432,9 +573,42 @@ async def run_repo_static(
     )
     if err:
         errors.append(f"triage: {err}")
-    triage = _extract_json(triage_text, "triage_json", {"findings": [], "summary": {}})
-    if not isinstance(triage, dict):
-        triage = {"findings": [], "summary": {}}
+    triage_value, _triage_source = _extract_json_artifact(triage_text, "triage_json")
+    if triage_value is _MISSING or not isinstance(triage_value, dict):
+        repair_text, repair_err = await _run_stage(
+            prompt=_repair_prompt(
+                "triage_json",
+                triage_text,
+                {
+                    "candidate_findings": findings,
+                    "votes": votes,
+                    "threat_model": threat_model[:4000],
+                },
+            ),
+            provider=provider,
+            model=model,
+            agent_env=agent_env,
+            repo_path=repo_path,
+            pi_config_dir=pi_config_dir,
+            container_name=f"repo_{_safe_repo_name(repo_path)}_triage_repair",
+            transcript_path=out_dir / "triage_repair_transcript.jsonl",
+            max_turns=min(max_turns, 10),
+            progress_prefix="[repo:triage:repair]",
+            primary_tag="triage_json",
+            allow_web=False,
+            tools=[],
+        )
+        repaired_value, _repaired_source = _extract_json_artifact(repair_text, "triage_json")
+        if repaired_value is _MISSING or not isinstance(repaired_value, dict):
+            if repair_err:
+                errors.append(f"triage_repair: {repair_err}")
+            errors.append("triage: missing or invalid <triage_json> artifact")
+            triage = {"findings": [], "summary": {}}
+        else:
+            triage_text = repair_text
+            triage = repaired_value
+    else:
+        triage = triage_value
     triage_markdown = parse_xml_tag(triage_text, "triage_markdown") or triage_text
     _write(out_dir / "TRIAGE.json", json.dumps(triage, indent=2))
     _write(out_dir / "TRIAGE.md", triage_markdown)

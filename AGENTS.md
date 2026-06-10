@@ -7,10 +7,10 @@ PITHOS' security posture, and run the local checks before handing work back.
 
 PITHOS is a Python/uv port of Anthropic's Mythos reference harness for Pi. It runs a
 static security scan through the `pi` coding agent, triages candidate findings, and then
-performs source-oracle verification. The intended flow is:
+performs source-oracle or opt-in live verification. The intended flow is:
 
 ```text
-dependency advisories -> threat model -> static scan -> triage -> source-oracle verification
+dependency advisories -> threat model -> static scan -> triage -> verification
 ```
 
 The CLI entry point is `pithos = "pithos.cli:main"`.
@@ -103,8 +103,18 @@ Useful flags:
 
 - `--no-advisories` skips OSV dependency advisory lookup.
 - `--web` allows Firecrawl web search when `FIRECRAWL_API_KEY` is set.
+- `--execute-app` enables opt-in live verification in a disposable runtime workspace.
+- `--runtime-profile <path>` points at an explicit `.pithos/runtime.yaml` profile.
+- `--finding-id <id>` limits verification to one or more findings.
 - `--results-dir <dir>` changes artifact output location.
 - `--max-turns`, `--votes`, and `--max-findings` tune scan breadth.
+
+Generate a runtime profile template for a target repo:
+
+```bash
+pithos runtime init /path/to/repo
+pithos runtime init /path/to/repo --dry-run
+```
 
 Artifacts are written under `results/<repo>/<timestamp>/` by default. Important outputs include
 `THREAT_MODEL.md`, `DEPENDENCY-ADVISORIES.json`, `DEPENDENCY-ADVISORIES.md`,
@@ -117,13 +127,19 @@ Target repositories may provide `.pithos/runtime.yaml` to describe safe runtime 
 ```yaml
 stack:
   - node
-build: pnpm install && pnpm build
-start: pnpm dev --hostname 0.0.0.0
-healthcheck: http://127.0.0.1:3000/
+environment:
+  sandbox: docker
+  install: pnpm install
+  start: pnpm dev --hostname 0.0.0.0
+  healthcheck: http://127.0.0.1:3000/
 env:
-  EXAMPLE_API_KEY: placeholder
-env_files:
-  - .env.example
+  EXAMPLE_API_KEY: env:EXAMPLE_API_KEY
+required_env:
+  - EXAMPLE_API_KEY
+  - PITHOS_ATTACKER_TOKEN
+personas:
+  attacker:
+    auth_header_env: PITHOS_ATTACKER_TOKEN
 mocks:
   stripe: true
 verification:
@@ -132,3 +148,15 @@ verification:
 
 If no profile exists, PITHOS infers a conservative profile for common Node/Next/Supabase repos and may
 report runtime verification as blocked or static-only.
+
+Live verification mirrors Cursor Cloud Agent setup: the profile declares an idempotent install/update
+command, optional Dockerfile build metadata, start and healthcheck commands, env variable names,
+personas, services, and mocks. Secret values must come from the shell, CI secret store, or Cursor-style
+environment secrets; do not commit them. If `--execute-app` is passed and required setup is missing,
+PITHOS writes `verify/RUNTIME-SETUP.md` instead of starting the target app.
+Local live runtime setup defaults to `environment.sandbox: docker`; use `subprocess` only for tests or
+explicit local smoke checks.
+Live verification does not load `.env.local` or other env files; users must explicitly export every
+required variable before running PITHOS.
+Use `pithos runtime init` to create a starter `.pithos/runtime.yaml`; it inspects `.env.example` for
+variable names but intentionally ignores `.env.local` values.

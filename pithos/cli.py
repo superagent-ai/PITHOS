@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 from .repo_runner import DEFAULT_REPO_MAX_TURNS, DEFAULT_REPO_VOTES, run_repo_static
 from .repo_source import DEFAULT_REPO_CACHE, redact_secrets, resolve_repo_source
+from .runtime_template import generate_runtime_profile_template, write_runtime_profile_template
 from .runtime_verifier import run_verify_repo
 from . import sandbox
 
@@ -138,8 +139,37 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--repo-cache-dir", type=Path, default=DEFAULT_REPO_CACHE)
     p_run.add_argument("--results-dir", type=Path, default=Path("results"))
     p_run.add_argument("--max-turns", type=int, default=DEFAULT_REPO_MAX_TURNS)
+    p_run.add_argument(
+        "--verify-max-turns",
+        type=int,
+        default=25,
+        help="Maximum turns for live verification-agent runs",
+    )
     p_run.add_argument("--votes", type=int, default=DEFAULT_REPO_VOTES)
     p_run.add_argument("--max-findings", type=int, default=12)
+    p_run.add_argument(
+        "--execute-app",
+        action="store_true",
+        help="Enable live verification in a disposable runtime environment",
+    )
+    p_run.add_argument(
+        "--runtime-profile",
+        type=Path,
+        default=None,
+        help="Path to a .pithos/runtime.yaml profile for live verification",
+    )
+    p_run.add_argument(
+        "--allow-inferred-runtime",
+        action="store_true",
+        help="Allow live verification to use an inferred runtime profile",
+    )
+    p_run.add_argument(
+        "--finding-id",
+        dest="finding_ids",
+        action="append",
+        default=None,
+        help="Verify only a specific finding id; repeat to include more",
+    )
     advisory = p_run.add_mutually_exclusive_group()
     advisory.add_argument(
         "--advisories",
@@ -167,6 +197,30 @@ def main(argv: list[str] | None = None) -> int:
         help="Directory containing Pi auth.json/models.json to inspect",
     )
 
+    p_runtime = sub.add_parser("runtime", help="Manage runtime verification setup")
+    runtime_sub = p_runtime.add_subparsers(dest="runtime_command")
+    p_runtime_init = runtime_sub.add_parser(
+        "init",
+        help="Generate a starter .pithos/runtime.yaml profile from repo inspection",
+    )
+    p_runtime_init.add_argument("repo", help="Local target repo path")
+    p_runtime_init.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write profile to this path instead of <repo>/.pithos/runtime.yaml",
+    )
+    p_runtime_init.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing runtime profile",
+    )
+    p_runtime_init.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the generated profile instead of writing it",
+    )
+
     args = parser.parse_args(argv)
     if args.version:
         from importlib.metadata import PackageNotFoundError, version
@@ -180,6 +234,11 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_run(args)
     if args.command == "doctor":
         return _cmd_doctor(args)
+    if args.command == "runtime":
+        if args.runtime_command == "init":
+            return _cmd_runtime_init(args)
+        p_runtime.print_help()
+        return 0
     parser.print_help()
     return 0
 
@@ -226,6 +285,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"  pi config:   {pi_config_dir}")
     print(f"  advisories:  {args.advisories}")
     print(f"  web:         {allow_web}")
+    print(f"  live verify: {args.execute_app}")
     print(f"  results:     {args.results_dir}")
     print()
 
@@ -248,8 +308,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
         verify = run_verify_repo(
             triage_path=scan.out_dir / "TRIAGE.json",
             repo_path=repo_path,
+            profile_path=args.runtime_profile,
             results_dir=scan.out_dir / "verify",
-            execute_app=False,
+            finding_ids=args.finding_ids,
+            execute_app=args.execute_app,
+            allow_inferred_runtime=args.allow_inferred_runtime,
+            provider=args.provider,
+            model=args.model,
+            agent_env=agent_env,
+            pi_config_dir=pi_config_dir,
+            max_agent_turns=args.verify_max_turns,
         )
     except KeyboardInterrupt:
         raise
@@ -310,6 +378,33 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         ok = ok and passed if name not in {"github_token", "firecrawl"} else ok
         print(f"  {name:16s} {'ok' if passed else 'missing'}")
     return 0 if ok else 1
+
+
+def _cmd_runtime_init(args: argparse.Namespace) -> int:
+    try:
+        if args.dry_run:
+            template = generate_runtime_profile_template(args.repo, profile_path=args.output)
+            print(template.content, end="")
+        else:
+            template = write_runtime_profile_template(
+                args.repo,
+                profile_path=args.output,
+                force=args.force,
+            )
+            print(f"wrote runtime profile: {template.path}")
+        if template.required_env:
+            stream = sys.stderr if args.dry_run else sys.stdout
+            print("required env vars:", file=stream)
+            for name in template.required_env:
+                print(f"  - {name}", file=stream)
+        if template.warnings:
+            print("warnings:", file=sys.stderr)
+            for warning in template.warnings:
+                print(f"  - {warning}", file=sys.stderr)
+    except Exception as e:
+        print(f"error: could not initialize runtime profile: {e}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _docker_ok() -> bool:

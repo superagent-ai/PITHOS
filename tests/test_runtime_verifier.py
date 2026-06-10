@@ -3,6 +3,7 @@
 """Unit coverage for general repo runtime verification."""
 
 import json
+import sys
 
 from pithos.runtime_profile import load_runtime_profile
 from pithos.runtime_verifier import run_verify_repo
@@ -23,6 +24,36 @@ def test_runtime_profile_infers_next_supabase(tmp_path):
     assert profile.database["type"] == "supabase"
     assert profile.database["migrations"] == "supabase/migrations"
     assert profile.start_command.startswith("pnpm dev")
+
+
+def test_runtime_profile_imports_cursor_environment(tmp_path):
+    repo = tmp_path / "app"
+    (repo / ".cursor").mkdir(parents=True)
+    (repo / ".pithos").mkdir()
+    (repo / ".cursor" / "environment.json").write_text(
+        json.dumps({"install": "pnpm install", "build": {"dockerfile": "Dockerfile"}})
+    )
+    (repo / ".pithos" / "runtime.yaml").write_text(
+        """
+environment:
+  start: pnpm dev --hostname 0.0.0.0
+  healthcheck: http://127.0.0.1:3000/
+required_env:
+  - PITHOS_TOKEN
+personas:
+  attacker:
+    auth_header_env: PITHOS_TOKEN
+""",
+        encoding="utf-8",
+    )
+
+    profile = load_runtime_profile(repo)
+
+    assert profile.inferred is False
+    assert profile.install_command == "pnpm install"
+    assert profile.environment["build"]["dockerfile"] == "Dockerfile"
+    assert profile.start_command.startswith("pnpm dev")
+    assert profile.required_env == ["PITHOS_TOKEN"]
 
 
 def test_verify_repo_confirms_landing_style_sql_findings(tmp_path):
@@ -151,6 +182,146 @@ def test_verify_repo_reports_static_only_when_app_execution_disabled(tmp_path):
     assert result.status == "completed_static_only"
     assert summary["status"] == "completed_static_only"
     assert summary["counts"]["blocked"] == 1
+
+
+def test_live_verify_writes_setup_guide_for_missing_environment(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    results = tmp_path / "results" / "app" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    (results / "VULN-FINDINGS.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "F001",
+                    "title": "Generic live authorization bypass",
+                    "category": "authorization bypass",
+                    "files": ["src/server.ts"],
+                }
+            ]
+        )
+    )
+    (results / "TRIAGE.json").write_text(
+        json.dumps({"findings": [{"id": "F001", "title": "Generic live authorization bypass"}]})
+    )
+
+    result = run_verify_repo(triage_path=results, execute_app=True)
+    summary = json.loads((results / "runtime" / "runtime-summary.json").read_text())
+
+    assert result.status == "completed_with_unverified"
+    assert summary["environment"]["ready"] is False
+    assert summary["counts"]["blocked"] == 1
+    assert (results / "runtime" / "RUNTIME-SETUP.md").exists()
+
+
+def test_live_verify_rejects_env_files(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / ".env.local").write_text("SECRET=value\n")
+    profile = repo / ".pithos" / "runtime.yaml"
+    profile.parent.mkdir()
+    profile.write_text(
+        f"""
+env_files:
+  - .env.local
+verification:
+  execute_app: true
+  agent_command: "{sys.executable} -c 'print(1)'"
+environment:
+  sandbox: subprocess
+""",
+        encoding="utf-8",
+    )
+    results = tmp_path / "results" / "app" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    (results / "VULN-FINDINGS.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "F001",
+                    "title": "Generic live authorization bypass",
+                    "category": "authorization bypass",
+                    "files": ["src/server.ts"],
+                }
+            ]
+        )
+    )
+    (results / "TRIAGE.json").write_text(
+        json.dumps({"findings": [{"id": "F001", "title": "Generic live authorization bypass"}]})
+    )
+
+    result = run_verify_repo(
+        triage_path=results,
+        profile_path=profile,
+        execute_app=True,
+    )
+    setup = (results / "runtime" / "RUNTIME-SETUP.md").read_text()
+
+    assert result.status == "completed_with_unverified"
+    assert result.verdicts[0].status == "blocked"
+    assert "env_files are not supported" in setup
+    assert ".env.local" in setup
+
+
+def test_live_verify_runs_profile_agent_command(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "verify_agent.py").write_text(
+        """
+import json
+import os
+
+with open(os.environ["PITHOS_FINDING_JSON"], encoding="utf-8") as f:
+    finding = json.load(f)
+verdict = {
+    "status": "not_reproduced",
+    "confidence": "medium",
+    "evidence": [f"checked {finding['id']} in a live sandbox"],
+}
+with open(os.environ["PITHOS_VERDICT_JSON"], "w", encoding="utf-8") as f:
+    json.dump(verdict, f)
+""",
+        encoding="utf-8",
+    )
+    profile = repo / ".pithos" / "runtime.yaml"
+    profile.parent.mkdir()
+    profile.write_text(
+        f"""
+verification:
+  execute_app: true
+  agent_command: "{sys.executable} verify_agent.py"
+environment:
+  sandbox: subprocess
+""",
+        encoding="utf-8",
+    )
+    results = tmp_path / "results" / "app" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    (results / "VULN-FINDINGS.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "F001",
+                    "title": "Generic live authorization bypass",
+                    "category": "authorization bypass",
+                    "files": ["src/server.ts"],
+                }
+            ]
+        )
+    )
+    (results / "TRIAGE.json").write_text(
+        json.dumps({"findings": [{"id": "F001", "title": "Generic live authorization bypass"}]})
+    )
+
+    result = run_verify_repo(triage_path=results, execute_app=True)
+
+    assert result.status == "completed"
+    assert result.verdicts[0].plugin == "live_agent"
+    assert result.verdicts[0].status == "not_reproduced"
+    assert (results / "runtime" / "F001" / "agent-command.json").exists()
 
 
 def test_verify_repo_confirms_polar_style_source_oracles(tmp_path):

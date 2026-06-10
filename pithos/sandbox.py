@@ -12,7 +12,7 @@ import contextlib
 import os
 import subprocess
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Sequence
 
 from . import agent_image, docker_ops
 
@@ -115,8 +115,9 @@ def agent_container(
     auth: dict[str, str] | None,
     memory: str = "4g",
     shm_size: str | None = None,
-    mounts: list[tuple[str, str]] | None = None,
+    mounts: list[Sequence[str]] | None = None,
     network: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> Iterator[str]:
     """Spawn the per-phase agent container and tear it down on exit.
 
@@ -133,7 +134,7 @@ def agent_container(
         network=network if network is not None else _default_network(),
         memory=memory,
         shm_size=shm_size,
-        env=container_env(auth),
+        env={**container_env(auth), **dict(extra_env or {})},
         mounts=list(mounts or []),
     )
     try:
