@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from pithos import runtime_plugins
 from pithos.events import EventSink
 from pithos.runtime_profile import load_runtime_profile
-from pithos.runtime_verifier import run_verify_repo
+from pithos.runtime_verifier import run_runtime_preflight, run_verify_repo
 
 
 def test_runtime_profile_infers_next_supabase(tmp_path):
@@ -241,6 +241,20 @@ def test_live_verify_writes_setup_guide_for_missing_environment(tmp_path):
     assert summary["environment"]["ready"] is False
     assert summary["counts"]["blocked"] == 1
     assert (results / "runtime" / "RUNTIME-SETUP.md").exists()
+
+
+def test_runtime_preflight_writes_setup_without_triage(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    out_dir = tmp_path / "results" / "app" / "run" / "verify"
+
+    result = run_runtime_preflight(repo_path=repo, results_dir=out_dir, execute_app=True)
+
+    assert result.out_dir == out_dir
+    assert result.preflight["ready"] is False
+    assert (out_dir / "environment-summary.json").exists()
+    assert (out_dir / "RUNTIME-SETUP.md").exists()
+    assert not (out_dir.parent / "TRIAGE.json").exists()
 
 
 def test_live_verify_rejects_env_files(tmp_path):

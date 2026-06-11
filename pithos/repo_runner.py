@@ -60,6 +60,11 @@ def _safe_repo_name(path: Path) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", name).strip("-") or "repo"
 
 
+def allocate_repo_run_dir(results_dir: Path, repo_path: Path) -> Path:
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return results_dir / _safe_repo_name(repo_path.resolve()) / timestamp
+
+
 def _git_metadata(repo: Path) -> dict[str, Any]:
     def run(*args: str) -> str | None:
         try:
@@ -485,13 +490,13 @@ async def run_repo_static(
     allow_web: bool = False,
     collect_advisories: bool = True,
     sandbox_mode: str = "docker",
+    out_dir: Path | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> RepoRunResult:
     start = time.time()
     repo_path = repo_path.resolve()
     backend = create_execution_backend(sandbox_mode)
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out_dir = results_dir / _safe_repo_name(repo_path) / timestamp
+    out_dir = out_dir or allocate_repo_run_dir(results_dir, repo_path)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     errors: list[str] = []
