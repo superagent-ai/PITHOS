@@ -62,6 +62,7 @@ def test_run_orchestrates_scan_then_verify(tmp_path, monkeypatch):
         assert kwargs["triage_path"] == triage_dir / "TRIAGE.json"
         assert kwargs["results_dir"] == triage_dir / "verify"
         assert kwargs["execute_app"] is False
+        assert kwargs["sandbox_mode"] == "docker"
         return VerifyResult()
 
     monkeypatch.setattr(cli, "_resolve_agent_env", lambda provider, pi_config_dir=None: ({}, None))
@@ -119,7 +120,12 @@ def test_run_passes_sandbox_mode(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_provider_auth_status", lambda provider, pi_config_dir=None: True)
     monkeypatch.setattr(cli, "resolve_repo_source", lambda *a, **k: Source())
     monkeypatch.setattr(cli, "run_repo_static", fake_scan)
-    monkeypatch.setattr(cli, "run_verify_repo", lambda **kwargs: VerifyResult())
+
+    def fake_verify(**kwargs):
+        assert kwargs["sandbox_mode"] == "local"
+        return VerifyResult()
+
+    monkeypatch.setattr(cli, "run_verify_repo", fake_verify)
 
     rc = cli.main(
         [
@@ -226,6 +232,7 @@ def test_run_passes_live_verification_flags(tmp_path, monkeypatch):
         assert kwargs["allow_inferred_runtime"] is True
         assert kwargs["provider"] == "anthropic"
         assert kwargs["model"] == "claude-sonnet-4-5"
+        assert kwargs["sandbox_mode"] == "docker"
         return VerifyResult()
 
     monkeypatch.setattr(cli, "_resolve_agent_env", lambda provider, pi_config_dir=None: ({}, None))

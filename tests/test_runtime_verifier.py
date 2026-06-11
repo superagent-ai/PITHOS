@@ -4,7 +4,9 @@
 
 import json
 import sys
+from types import SimpleNamespace
 
+from pithos import runtime_plugins
 from pithos.runtime_profile import load_runtime_profile
 from pithos.runtime_verifier import run_verify_repo
 
@@ -258,11 +260,17 @@ environment:
         execute_app=True,
     )
     setup = (results / "runtime" / "RUNTIME-SETUP.md").read_text()
+    summary = json.loads((results / "runtime" / "runtime-summary.json").read_text())
 
     assert result.status == "completed_with_unverified"
     assert result.verdicts[0].status == "blocked"
     assert "env_files are not supported" in setup
     assert ".env.local" in setup
+    assert summary["environment"]["sandbox_backend"] == "local"
+    assert any(
+        "subprocess runtime sandbox backend is deprecated" in warning
+        for warning in summary["environment"]["warnings"]
+    )
 
 
 def test_live_verify_runs_profile_agent_command(tmp_path):
@@ -293,7 +301,7 @@ verification:
   execute_app: true
   agent_command: "{sys.executable} verify_agent.py"
 environment:
-  sandbox: subprocess
+  sandbox: local
 """,
         encoding="utf-8",
     )
@@ -317,11 +325,85 @@ environment:
     )
 
     result = run_verify_repo(triage_path=results, execute_app=True)
+    summary = json.loads((results / "runtime" / "runtime-summary.json").read_text())
 
     assert result.status == "completed"
     assert result.verdicts[0].plugin == "live_agent"
     assert result.verdicts[0].status == "not_reproduced"
+    assert summary["environment"]["sandbox_backend"] == "local"
     assert (results / "runtime" / "F001" / "agent-command.json").exists()
+
+
+def test_live_verify_runs_pi_agent_locally_without_docker(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    profile = repo / ".pithos" / "runtime.yaml"
+    profile.parent.mkdir()
+    profile.write_text(
+        """
+verification:
+  execute_app: true
+environment:
+  sandbox: local
+""",
+        encoding="utf-8",
+    )
+    results = tmp_path / "results" / "app" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    (results / "VULN-FINDINGS.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "F001",
+                    "title": "Generic live authorization bypass",
+                    "category": "authorization bypass",
+                    "files": ["src/server.ts"],
+                }
+            ]
+        )
+    )
+    (results / "TRIAGE.json").write_text(
+        json.dumps({"findings": [{"id": "F001", "title": "Generic live authorization bypass"}]})
+    )
+
+    async def fake_run_agent_process(prompt, **kwargs):
+        assert kwargs["command_prefix"] == ["pi"]
+        assert "/work/repo" not in prompt
+        assert kwargs["cwd"]
+        payload = json.dumps(
+            {
+                "status": "not_reproduced",
+                "confidence": "high",
+                "evidence": ["ran local pi verification"],
+            }
+        )
+        return SimpleNamespace(
+            error=None,
+            last_assistant_message=payload,
+            find_tagged_message=lambda _tag: payload,
+        )
+
+    monkeypatch.setattr(runtime_plugins, "run_agent_process", fake_run_agent_process)
+    monkeypatch.setattr(
+        runtime_plugins.docker_ops,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker was called")),
+    )
+
+    result = run_verify_repo(
+        triage_path=results,
+        execute_app=True,
+        provider="anthropic",
+        model="claude-sonnet-4-5",
+        sandbox_mode="local",
+    )
+    summary = json.loads((results / "runtime" / "runtime-summary.json").read_text())
+
+    assert result.status == "completed"
+    assert result.verdicts[0].status == "not_reproduced"
+    assert result.verdicts[0].artifacts["transcript"].endswith("live-agent-transcript.jsonl")
+    assert summary["environment"]["sandbox_backend"] == "local"
 
 
 def test_verify_repo_confirms_polar_style_source_oracles(tmp_path):

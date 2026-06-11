@@ -19,6 +19,10 @@ from typing import Any
 from . import agent_image, docker_ops, sandbox as agent_sandbox
 from .runtime_profile import AppRuntimeProfile, required_env_names
 
+RUNTIME_SANDBOX_BACKENDS = ("docker", "local")
+LEGACY_RUNTIME_SANDBOX_BACKENDS = {"subprocess": "local"}
+RUNTIME_SANDBOX_ENV = "PITHOS_RUNTIME_SANDBOX_BACKEND"
+
 
 @dataclass(frozen=True)
 class CommandResult:
@@ -276,16 +280,7 @@ class EphemeralAppSandbox:
 
     @property
     def backend(self) -> str:
-        raw = (
-            self.profile.environment.get("sandbox")
-            or self.profile.environment.get("backend")
-            or os.environ.get("PITHOS_RUNTIME_SANDBOX_BACKEND")
-            or "docker"
-        )
-        backend = str(raw)
-        if backend not in {"docker", "subprocess"}:
-            raise RuntimeError(f"unsupported runtime sandbox backend: {backend}")
-        return backend
+        return normalize_runtime_sandbox_backend(runtime_sandbox_backend_value(self.profile))
 
     def _ensure_container(self) -> str:
         if self._container:
@@ -373,6 +368,39 @@ def _resolve_env_value(value: str) -> str:
     if match:
         return os.environ.get(match.group(1), "")
     return value
+
+
+def runtime_sandbox_backend_value(
+    profile: AppRuntimeProfile, *, default: str | None = None
+) -> object:
+    return (
+        profile.environment.get("sandbox")
+        or profile.environment.get("backend")
+        or os.environ.get(RUNTIME_SANDBOX_ENV)
+        or default
+        or "docker"
+    )
+
+
+def normalize_runtime_sandbox_backend(raw: object) -> str:
+    backend = str(raw).strip().lower()
+    backend = LEGACY_RUNTIME_SANDBOX_BACKENDS.get(backend, backend)
+    if backend not in RUNTIME_SANDBOX_BACKENDS:
+        allowed = ", ".join(RUNTIME_SANDBOX_BACKENDS)
+        raise RuntimeError(f"unsupported runtime sandbox backend: {raw}; choose {allowed}")
+    return backend
+
+
+def legacy_runtime_sandbox_warning(raw: object) -> str | None:
+    backend = str(raw).strip().lower()
+    if backend in LEGACY_RUNTIME_SANDBOX_BACKENDS:
+        replacement = LEGACY_RUNTIME_SANDBOX_BACKENDS[backend]
+        return (
+            f"{backend} runtime sandbox backend is deprecated; use {replacement}. "
+            f"{replacement} runs app commands and live agents in the current environment "
+            "and is not isolated."
+        )
+    return None
 
 
 def _service_commands(services: dict[str, Any]) -> list[tuple[str, str]]:

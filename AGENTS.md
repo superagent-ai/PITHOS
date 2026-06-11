@@ -160,8 +160,8 @@ command, optional Dockerfile build metadata, start and healthcheck commands, env
 personas, services, and mocks. Secret values must come from the shell, CI secret store, or Cursor-style
 environment secrets; do not commit them. If `--execute-app` is passed and required setup is missing,
 PITHOS writes `verify/RUNTIME-SETUP.md` instead of starting the target app.
-Local live runtime setup defaults to `environment.sandbox: docker`; use `subprocess` only for tests or
-explicit local smoke checks.
+Live runtime setup defaults to `environment.sandbox: docker`; use `environment.sandbox: local`
+only in a disposable outer sandbox, ephemeral CI runner, or explicit local smoke check.
 Live verification does not load `.env.local` or other env files; users must explicitly export every
 required variable before running PITHOS.
 Use `pithos runtime init` to create a starter `.pithos/runtime.yaml`; it inspects `.env.example` for

@@ -17,6 +17,11 @@ from .repo_runner import _safe_repo_name
 from .runtime_artifacts import RuntimeFinding, RuntimeVerdict, write_runtime_json
 from .runtime_plugins import select_plugin
 from .runtime_profile import AppRuntimeProfile, load_runtime_profile, required_env_names
+from .runtime_sandbox import (
+    legacy_runtime_sandbox_warning,
+    normalize_runtime_sandbox_backend,
+    runtime_sandbox_backend_value,
+)
 
 
 @dataclass(frozen=True)
@@ -54,6 +59,7 @@ def run_verify_repo(
     model: str | None = None,
     agent_env: dict[str, str] | None = None,
     pi_config_dir: Path | None = None,
+    sandbox_mode: str | None = None,
 ) -> RuntimeVerifyResult:
     start = time.time()
     triage_file = _resolve_triage_file(triage_path)
@@ -67,6 +73,7 @@ def run_verify_repo(
         allow_inferred_runtime=allow_inferred_runtime,
         provider=provider,
         model=model,
+        sandbox_mode=sandbox_mode,
     )
     if execute_app and not preflight["ready"]:
         _write_setup_guide(out_dir / "RUNTIME-SETUP.md", profile, preflight)
@@ -81,8 +88,12 @@ def run_verify_repo(
             "pi_config_dir": str(pi_config_dir) if pi_config_dir else None,
             "auth_env_keys": sorted((agent_env or {}).keys()),
         }
+    environment = dict(profile.environment)
+    if preflight["sandbox_backend"] in {"docker", "local"}:
+        environment["sandbox"] = preflight["sandbox_backend"]
     profile = replace(
         profile,
+        environment=environment,
         verification={
             **profile.verification,
             "execute_app": execute_app,
@@ -214,23 +225,32 @@ def _environment_preflight(
     allow_inferred_runtime: bool,
     provider: str | None,
     model: str | None,
+    sandbox_mode: str | None,
 ) -> dict[str, Any]:
     required = required_env_names(profile)
     missing = [name for name in required if not os.environ.get(name)]
     issues: list[str] = []
     warnings: list[str] = []
-    backend = str(
-        profile.environment.get("sandbox")
-        or profile.environment.get("backend")
-        or os.environ.get("PITHOS_RUNTIME_SANDBOX_BACKEND")
-        or "docker"
-    )
-    if execute_app and backend not in {"docker", "subprocess"}:
-        issues.append(f"unsupported runtime sandbox backend: {backend}")
+    raw_backend = runtime_sandbox_backend_value(profile, default=sandbox_mode)
+    try:
+        backend = normalize_runtime_sandbox_backend(raw_backend)
+    except RuntimeError:
+        backend = str(raw_backend)
+        if execute_app:
+            issues.append(
+                f"unsupported runtime sandbox backend: {raw_backend}; choose docker or local"
+            )
     if execute_app and backend == "docker" and not shutil.which("docker"):
         issues.append("Docker runtime sandbox requested but docker is not installed")
-    if execute_app and backend == "subprocess":
-        warnings.append("subprocess runtime backend is for local tests only and is not isolated")
+    if execute_app and backend == "local":
+        legacy_warning = legacy_runtime_sandbox_warning(raw_backend)
+        warnings.append(
+            legacy_warning
+            or (
+                "local runtime sandbox runs app commands and live agents in the current "
+                "environment and is not isolated"
+            )
+        )
     if execute_app and profile.inferred and not allow_inferred_runtime:
         issues.append(
             "live verification requires an explicit .pithos/runtime.yaml profile "
