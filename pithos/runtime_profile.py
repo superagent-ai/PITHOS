@@ -19,6 +19,8 @@ from typing import Any
 
 import yaml
 
+from .env_discovery import collect_env_hints
+
 PROFILE_REL_PATH = ".pithos/runtime.yaml"
 CURSOR_ENV_REL_PATH = ".cursor/environment.json"
 _ENV_REF_RE = re.compile(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$")
@@ -168,6 +170,7 @@ def infer_runtime_profile(repo: Path) -> AppRuntimeProfile:
     environment = cursor_env if cursor_env else {}
     if install is None and isinstance(environment.get("install"), str):
         install = environment["install"]
+    env_report = collect_env_hints(repo)
 
     return AppRuntimeProfile(
         repo_path=repo.resolve(),
@@ -182,6 +185,7 @@ def infer_runtime_profile(repo: Path) -> AppRuntimeProfile:
         terminals=_terminal_commands(environment.get("terminals")),
         database=database,
         mocks=mocks,
+        required_env=env_report.required_names(),
     )
 
 
