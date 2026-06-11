@@ -201,7 +201,7 @@ def _env_example_hints(repo: Path, errors: list[str]) -> list[EnvHint]:
     hints: list[EnvHint] = []
     for name in ENV_EXAMPLE_NAMES:
         path = repo / name
-        if not path.exists():
+        if _has_symlink_part(path, repo) or not path.exists():
             continue
         rel = _rel(path, repo)
         try:
@@ -220,10 +220,12 @@ def _env_example_hints(repo: Path, errors: list[str]) -> list[EnvHint]:
 
 def _github_workflow_hints(repo: Path, errors: list[str]) -> list[EnvHint]:
     workflows = repo / ".github" / "workflows"
-    if not workflows.is_dir():
+    if _has_symlink_part(workflows, repo) or not workflows.is_dir():
         return []
     hints: list[EnvHint] = []
     for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
+        if _has_symlink_part(path, repo):
+            continue
         rel = _rel(path, repo)
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
@@ -287,11 +289,12 @@ def _source_hints(repo: Path, errors: list[str]) -> tuple[list[EnvHint], int, in
 
 def _source_paths(repo: Path) -> Iterable[Path]:
     for path in repo.rglob("*"):
-        if not path.is_file() or path.suffix not in SOURCE_EXTENSIONS:
+        rel_parts = path.relative_to(repo).parts
+        if any(part in SKIP_DIRS or part.startswith(".git") for part in rel_parts):
             continue
-        if any(
-            part in SKIP_DIRS or part.startswith(".git") for part in path.relative_to(repo).parts
-        ):
+        if _has_symlink_part(path, repo):
+            continue
+        if not path.is_file() or path.suffix not in SOURCE_EXTENSIONS:
             continue
         yield path
 
@@ -324,6 +327,19 @@ def _dedupe_hints(hints: list[EnvHint]) -> list[EnvHint]:
         seen.add(key)
         out.append(hint)
     return out
+
+
+def _has_symlink_part(path: Path, repo: Path) -> bool:
+    try:
+        rel_parts = path.relative_to(repo).parts
+    except ValueError:
+        return True
+    current = repo
+    for part in rel_parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
 
 
 def _rel(path: Path, repo: Path) -> str:
