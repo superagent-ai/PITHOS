@@ -32,7 +32,7 @@ from .runtime_artifacts import (
     VerificationPlan,
     write_runtime_json,
 )
-from .runtime_profile import AppRuntimeProfile
+from .runtime_profile import AppRuntimeProfile, required_env_names
 from .runtime_sandbox import EphemeralAppSandbox
 
 
@@ -1324,7 +1324,7 @@ def _live_agent_prompt(profile: AppRuntimeProfile, finding: RuntimeFinding) -> s
         "start": profile.start_command,
         "healthcheck": profile.healthcheck_url,
         "seed": profile.seed_command,
-        "required_env": profile.required_env,
+        "required_env": required_env_names(profile),
         "services": profile.services,
         "terminals": profile.terminals,
         "personas": profile.personas,

@@ -71,3 +71,40 @@ def test_generate_runtime_template_imports_cursor_environment(tmp_path):
     assert data["environment"]["healthcheck"] == "http://127.0.0.1:4000/"
     assert data["environment"]["sandbox"] == "docker"
     assert data["environment"]["build"]["dockerfile"] == "Dockerfile"
+
+
+def test_generate_runtime_template_includes_ci_and_source_env_names(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "package.json").write_text(
+        json.dumps({"scripts": {"dev": "next dev"}}),
+        encoding="utf-8",
+    )
+    workflows = repo / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "ci.yaml").write_text(
+        """
+env:
+  PITHOS_TEST_PAYMENT_SECRET: ${{ secrets.PITHOS_TEST_PAYMENT_SECRET }}
+jobs:
+  test:
+    steps:
+      - run: echo "${{ vars.PITHOS_TEST_PUBLIC_ORIGIN }}"
+""",
+        encoding="utf-8",
+    )
+    app = repo / "app"
+    app.mkdir()
+    (app / "route.ts").write_text(
+        "const url = process.env.PITHOS_TEST_DATABASE_URL;\n",
+        encoding="utf-8",
+    )
+
+    template = generate_runtime_profile_template(repo)
+    data = yaml.safe_load(template.content)
+
+    assert "PITHOS_TEST_DATABASE_URL" in data["required_env"]
+    assert "PITHOS_TEST_PAYMENT_SECRET" in data["required_env"]
+    assert "PITHOS_TEST_PUBLIC_ORIGIN" in data["required_env"]
+    assert "Added env vars discovered from" in "\n".join(template.warnings)
+    assert "secrets.PITHOS_TEST_PAYMENT_SECRET" not in template.content

@@ -9,7 +9,8 @@ from types import SimpleNamespace
 
 from pithos import runtime_plugins
 from pithos.events import EventSink
-from pithos.runtime_profile import load_runtime_profile
+from pithos.runtime_artifacts import RuntimeFinding
+from pithos.runtime_profile import AppRuntimeProfile, load_runtime_profile
 from pithos.runtime_verifier import run_runtime_preflight, run_verify_repo
 
 
@@ -257,6 +258,55 @@ def test_runtime_preflight_writes_setup_without_triage(tmp_path):
     assert not (out_dir.parent / "TRIAGE.json").exists()
 
 
+def test_runtime_preflight_reports_discovered_env_sources(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "package.json").write_text(
+        '{"scripts":{"dev":"next dev"}}\n',
+        encoding="utf-8",
+    )
+    workflows = repo / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "ci.yml").write_text(
+        """
+env:
+  PITHOS_TEST_RUNTIME_TOKEN: ${{ secrets.PITHOS_TEST_RUNTIME_TOKEN }}
+""",
+        encoding="utf-8",
+    )
+    src = repo / "src"
+    src.mkdir()
+    (src / "server.ts").write_text(
+        "const database = process.env.PITHOS_TEST_RUNTIME_DATABASE_URL;\n",
+        encoding="utf-8",
+    )
+    for name in ("PITHOS_TEST_RUNTIME_TOKEN", "PITHOS_TEST_RUNTIME_DATABASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    out_dir = tmp_path / "results" / "app" / "run" / "verify"
+
+    result = run_runtime_preflight(
+        repo_path=repo,
+        results_dir=out_dir,
+        execute_app=True,
+        allow_inferred_runtime=True,
+        provider="test-provider",
+        model="test-model",
+        sandbox_mode="local",
+    )
+    setup = (out_dir / "RUNTIME-SETUP.md").read_text(encoding="utf-8")
+
+    assert result.preflight["ready"] is False
+    assert "PITHOS_TEST_RUNTIME_DATABASE_URL" in result.preflight["required_env"]
+    assert "PITHOS_TEST_RUNTIME_TOKEN" in result.preflight["missing_env"]
+    assert (
+        result.preflight["env_sources"]["PITHOS_TEST_RUNTIME_DATABASE_URL"][0]["path"]
+        == "src/server.ts"
+    )
+    assert (
+        "`PITHOS_TEST_RUNTIME_TOKEN` - detected from github_actions:.github/workflows/ci.yml"
+    ) in setup
+
+
 def test_live_verify_rejects_env_files(tmp_path):
     repo = tmp_path / "app"
     repo.mkdir()
@@ -443,6 +493,26 @@ environment:
     assert summary["counts"]["not_reproduced"] == 1
     assert len(summary["counts"]) == 5
     assert (results / "runtime" / "F001" / "agent-command.json").exists()
+
+
+def test_live_agent_prompt_uses_aggregated_required_env(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    profile = AppRuntimeProfile(
+        repo_path=repo,
+        required_env=["PITHOS_TEST_REQUIRED_TOKEN"],
+        env={"COPIED": "env:PITHOS_TEST_COPIED_TOKEN"},
+        personas={"attacker": {"auth_header_env": "PITHOS_TEST_ATTACKER_TOKEN"}},
+        services={"stripe": {"api_key_env": "PITHOS_TEST_STRIPE_TOKEN"}},
+    )
+    finding = RuntimeFinding(id="F001", title="Authorization bypass")
+
+    prompt = runtime_plugins._live_agent_prompt(profile, finding)
+
+    assert "PITHOS_TEST_REQUIRED_TOKEN" in prompt
+    assert "PITHOS_TEST_COPIED_TOKEN" in prompt
+    assert "PITHOS_TEST_ATTACKER_TOKEN" in prompt
+    assert "PITHOS_TEST_STRIPE_TOKEN" in prompt
 
 
 def test_live_verify_runs_pi_agent_locally_without_docker(tmp_path, monkeypatch):

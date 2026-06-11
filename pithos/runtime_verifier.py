@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .events import NULL_EVENT_SINK, EventSinkLike, artifact_data
+from .env_discovery import collect_env_hints
 from .repo_runner import _safe_repo_name
 from .runtime_artifacts import RuntimeFinding, RuntimeVerdict, write_runtime_json
 from .runtime_plugins import select_plugin
@@ -488,6 +489,8 @@ def _environment_preflight(
 ) -> dict[str, Any]:
     required = required_env_names(profile)
     missing = [name for name in required if not os.environ.get(name)]
+    env_report = collect_env_hints(profile.repo_path)
+    env_sources = _env_sources(required, profile, env_report.sources_by_name())
     issues: list[str] = []
     warnings: list[str] = []
     raw_backend = runtime_sandbox_backend_value(profile, default=sandbox_mode)
@@ -542,6 +545,12 @@ def _environment_preflight(
         "profile_path": str(profile.profile_path) if profile.profile_path else None,
         "required_env": required,
         "missing_env": missing,
+        "env_sources": env_sources,
+        "env_discovery": {
+            "scanned_files": env_report.scanned_files,
+            "skipped_files": env_report.skipped_files,
+            "errors": env_report.errors,
+        },
         "env_files": profile.env_files,
         "issues": issues,
         "warnings": warnings,
@@ -577,7 +586,7 @@ def _write_setup_guide(path: Path, profile: AppRuntimeProfile, preflight: dict[s
         lines.append("- Review the warnings below before enabling live verification.")
     if preflight["missing_env"]:
         lines += ["", "## Missing Environment Variables", ""]
-        lines.extend(f"- `{name}`" for name in preflight["missing_env"])
+        lines.extend(_missing_env_lines(preflight["missing_env"], preflight.get("env_sources", {})))
         lines += [
             "",
             "Define these in the shell, CI secret store, or Cursor-style environment secrets.",
@@ -630,6 +639,45 @@ def _write_setup_guide(path: Path, profile: AppRuntimeProfile, preflight: dict[s
         "",
     ]
     path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _env_sources(
+    required: list[str],
+    profile: AppRuntimeProfile,
+    discovered: dict[str, list[dict[str, str]]],
+) -> dict[str, list[dict[str, str]]]:
+    sources = {name: list(discovered.get(name, [])) for name in required}
+    profile_path = str(profile.profile_path) if profile.profile_path else "inferred runtime profile"
+    for name in required:
+        if name in profile.required_env and (profile.profile_path or not sources[name]):
+            entry = {"source": "runtime_profile", "path": profile_path, "confidence": "high"}
+            if entry not in sources[name]:
+                sources[name].append(entry)
+    return {name: sources[name] for name in sorted(sources) if sources[name]}
+
+
+def _missing_env_lines(
+    names: list[str],
+    sources: dict[str, list[dict[str, str]]],
+) -> list[str]:
+    lines: list[str] = []
+    for name in names:
+        source_text = _source_summary(sources.get(name, []))
+        suffix = f" - detected from {source_text}" if source_text else ""
+        lines.append(f"- `{name}`{suffix}")
+    return lines
+
+
+def _source_summary(sources: list[dict[str, str]]) -> str:
+    labels: list[str] = []
+    for source in sources[:3]:
+        label = source.get("path") or source.get("source")
+        kind = source.get("source")
+        if kind and label and label != kind:
+            label = f"{kind}:{label}"
+        if label and label not in labels:
+            labels.append(label)
+    return ", ".join(labels)
 
 
 def _write_run_markdown(path: Path, summary: dict[str, Any]) -> None:

@@ -5,16 +5,14 @@
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from .env_discovery import collect_env_hints, env_names_from_examples
 from .runtime_profile import CURSOR_ENV_REL_PATH, PROFILE_REL_PATH, RuntimeProfileError
-
-_ENV_ASSIGN_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
 
 
 @dataclass(frozen=True)
@@ -40,7 +38,9 @@ def generate_runtime_profile_template(
     package = _load_package_json(repo)
     package_manager = _detect_package_manager(repo, package)
     cursor_env = _load_cursor_environment(repo)
-    env_names = _env_names_from_example(repo)
+    env_report = collect_env_hints(repo)
+    env_names = env_report.required_names()
+    example_env_names = env_names_from_examples(repo)
     mocks = _infer_mocks(repo, package)
     stack = _detect_stack(repo)
     environment = _environment_config(repo, package, package_manager, cursor_env)
@@ -64,7 +64,13 @@ def generate_runtime_profile_template(
     if database:
         profile["database"] = database
 
-    warnings = _warnings(repo, env_names, cursor_env)
+    warnings = _warnings(
+        repo,
+        env_names,
+        example_env_names,
+        cursor_env,
+        env_report.sources_by_name(),
+    )
     content = _render_profile(profile, warnings)
     return RuntimeProfileTemplate(
         repo_path=repo,
@@ -121,19 +127,6 @@ def _load_cursor_environment(repo: Path) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def _env_names_from_example(repo: Path) -> list[str]:
-    names: set[str] = set()
-    for name in (".env.example", ".env.sample", "env.example"):
-        path = repo / name
-        if not path.exists():
-            continue
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            match = _ENV_ASSIGN_RE.match(line)
-            if match:
-                names.add(match.group(1))
-    return sorted(names)
 
 
 def _infer_mocks(repo: Path, package: dict[str, Any]) -> list[str]:
@@ -216,12 +209,32 @@ def _database_config(repo: Path) -> dict[str, Any]:
     return {}
 
 
-def _warnings(repo: Path, env_names: list[str], cursor_env: dict[str, Any]) -> list[str]:
+def _warnings(
+    repo: Path,
+    env_names: list[str],
+    example_env_names: list[str],
+    cursor_env: dict[str, Any],
+    env_sources: dict[str, list[dict[str, str]]],
+) -> list[str]:
     warnings: list[str] = []
     if (repo / ".env.local").exists():
         warnings.append(".env.local detected but intentionally ignored; export required env vars.")
-    if not env_names:
+    if not example_env_names:
         warnings.append("No .env.example variables found; review required_env manually.")
+    discovered_only = sorted(set(env_names) - set(example_env_names))
+    if discovered_only:
+        source_names = sorted(
+            {
+                source["source"]
+                for name in discovered_only
+                for source in env_sources.get(name, [])
+                if source.get("source")
+            }
+        )
+        source_label = ", ".join(source_names) if source_names else "code/config"
+        warnings.append(
+            f"Added env vars discovered from {source_label}; review required_env manually."
+        )
     if cursor_env:
         warnings.append(f"Imported setup hints from {CURSOR_ENV_REL_PATH}; review before use.")
     return warnings
