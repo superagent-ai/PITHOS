@@ -13,14 +13,12 @@ RUNTIME_CONFIRMED = "confirmed_runtime"
 RUNTIME_NOT_REPRODUCED = "not_reproduced"
 RUNTIME_BLOCKED = "blocked"
 RUNTIME_INCONCLUSIVE = "inconclusive_runtime"
-RUNTIME_UNSAFE = "unsafe_to_test"
 
 RUNTIME_STATUSES = {
     RUNTIME_CONFIRMED,
     RUNTIME_NOT_REPRODUCED,
     RUNTIME_BLOCKED,
     RUNTIME_INCONCLUSIVE,
-    RUNTIME_UNSAFE,
 }
 
 
@@ -66,7 +64,6 @@ class VerificationPlan:
     preconditions: list[str] = field(default_factory=list)
     probe: dict[str, Any] = field(default_factory=dict)
     oracle: dict[str, Any] = field(default_factory=dict)
-    unsafe: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

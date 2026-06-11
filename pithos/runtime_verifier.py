@@ -40,9 +40,7 @@ class RuntimeVerifyResult:
             return "runtime_findings_confirmed"
         if not self.profile.verification.get("execute_app"):
             return "completed_static_only"
-        if any(
-            v.status in {"blocked", "inconclusive_runtime", "unsafe_to_test"} for v in self.verdicts
-        ):
+        if any(v.status in {"blocked", "inconclusive_runtime"} for v in self.verdicts):
             return "completed_with_unverified"
         return "completed"
 
@@ -313,7 +311,6 @@ def _counts(verdicts: list[RuntimeVerdict]) -> dict[str, int]:
         "not_reproduced": 0,
         "blocked": 0,
         "inconclusive_runtime": 0,
-        "unsafe_to_test": 0,
     }
     for v in verdicts:
         out[v.status] = out.get(v.status, 0) + 1
@@ -325,7 +322,7 @@ def _summary_status(verdicts: list[RuntimeVerdict], *, execute_app: bool) -> str
         return "runtime_findings_confirmed"
     if not execute_app:
         return "completed_static_only"
-    if any(v.status in {"blocked", "inconclusive_runtime", "unsafe_to_test"} for v in verdicts):
+    if any(v.status in {"blocked", "inconclusive_runtime"} for v in verdicts):
         return "completed_with_unverified"
     return "completed"
 

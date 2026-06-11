@@ -360,6 +360,77 @@ environment:
     assert (results / "runtime" / "F001" / "agent-command.json").exists()
 
 
+def test_live_verify_runs_external_side_effect_findings_in_staging(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "verify_agent.py").write_text(
+        """
+import json
+import os
+
+with open(os.environ["PITHOS_FINDING_JSON"], encoding="utf-8") as f:
+    finding = json.load(f)
+verdict = {
+    "status": "not_reproduced",
+    "confidence": "high",
+    "evidence": [f"exercised staged payment flow for {finding['id']}"],
+}
+with open(os.environ["PITHOS_VERDICT_JSON"], "w", encoding="utf-8") as f:
+    json.dump(verdict, f)
+""",
+        encoding="utf-8",
+    )
+    profile = repo / ".pithos" / "runtime.yaml"
+    profile.parent.mkdir()
+    profile.write_text(
+        f"""
+verification:
+  execute_app: true
+  agent_command: "{sys.executable} verify_agent.py"
+environment:
+  sandbox: local
+""",
+        encoding="utf-8",
+    )
+    results = tmp_path / "results" / "app" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    (results / "VULN-FINDINGS.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "F001",
+                    "title": "Stripe charge endpoint can capture arbitrary staged payments",
+                    "category": "payment provider side effect",
+                    "files": ["src/payments.ts"],
+                }
+            ]
+        )
+    )
+    (results / "TRIAGE.json").write_text(
+        json.dumps(
+            {
+                "findings": [
+                    {
+                        "id": "F001",
+                        "title": "Stripe charge endpoint can capture arbitrary staged payments",
+                    }
+                ]
+            }
+        )
+    )
+
+    result = run_verify_repo(triage_path=results, execute_app=True)
+    summary = json.loads((results / "runtime" / "runtime-summary.json").read_text())
+
+    assert result.status == "completed"
+    assert result.verdicts[0].plugin == "live_agent"
+    assert result.verdicts[0].status == "not_reproduced"
+    assert summary["counts"]["not_reproduced"] == 1
+    assert len(summary["counts"]) == 5
+    assert (results / "runtime" / "F001" / "agent-command.json").exists()
+
+
 def test_live_verify_runs_pi_agent_locally_without_docker(tmp_path, monkeypatch):
     repo = tmp_path / "app"
     repo.mkdir()

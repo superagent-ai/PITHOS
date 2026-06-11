@@ -26,7 +26,6 @@ from .runtime_artifacts import (
     RUNTIME_CONFIRMED,
     RUNTIME_INCONCLUSIVE,
     RUNTIME_NOT_REPRODUCED,
-    RUNTIME_UNSAFE,
     ProbeArtifact,
     RuntimeFinding,
     RuntimeVerdict,
@@ -779,7 +778,7 @@ class LiveAgentVerifier:
                 "Live verification was explicitly enabled.",
                 "Runtime profile preflight completed successfully.",
                 "The agent may run the project only in the copied sandbox workspace.",
-                "External side effects require declared mocks or staging targets.",
+                "Live verification uses configured staging, sandbox, mock, local, or loopback resources.",
             ],
             probe={
                 "kind": "agent_led_live_verification",
@@ -791,7 +790,6 @@ class LiveAgentVerifier:
                 "confirmed_runtime": "The agent reproduced the unsafe behavior with live evidence.",
                 "not_reproduced": "The live system rejected or prevented the unsafe behavior.",
                 "inconclusive_runtime": "The agent could not reach a reliable runtime conclusion.",
-                "unsafe_to_test": "The required reproduction would touch undeclared external side effects.",
             },
         )
 
@@ -818,19 +816,6 @@ class LiveAgentVerifier:
                 finding,
                 plan,
                 "runtime environment preflight failed; see verify/RUNTIME-SETUP.md",
-            )
-        elif _unsafe_without_mock(self.profile, finding):
-            verdict = RuntimeVerdict(
-                finding_id=finding.id,
-                title=finding.title,
-                plugin=self.name,
-                status=RUNTIME_UNSAFE,
-                confidence="medium",
-                evidence=[
-                    "The finding appears to require an external or destructive side effect.",
-                    "The runtime profile does not declare a safe mock or staging target for that effect.",
-                ],
-                plan=plan.to_dict(),
             )
         else:
             try:
@@ -1237,29 +1222,6 @@ def _route_from_files(files: list[str]) -> str | None:
     return None
 
 
-def _unsafe_without_mock(profile: AppRuntimeProfile, finding: RuntimeFinding) -> bool:
-    text = " ".join(
-        [
-            finding.title,
-            finding.category,
-            finding.exploit_scenario,
-            *finding.evidence,
-            *finding.files,
-        ]
-    ).lower()
-    external_keys = {
-        "stripe": ("stripe", "billing", "charge", "payment", "payout"),
-        "email": ("email", "smtp", "sendgrid", "mailgun"),
-        "aws": ("aws", "s3", "ses", "sns", "sqs"),
-        "webhook": ("webhook", "ssrf", "callback", "outbound"),
-        "production": ("production", "prod data", "real customer"),
-    }
-    for mock_name, needles in external_keys.items():
-        if any(needle in text for needle in needles) and not profile.mocks.get(mock_name):
-            return True
-    return False
-
-
 def _local_pi_env(app: EphemeralAppSandbox, agent_cfg: dict[str, object]) -> dict[str, str]:
     env = app.env()
     env["PI_OFFLINE"] = "1"
@@ -1347,11 +1309,10 @@ You are running authorized live security verification inside a disposable PITHOS
 Hard requirements:
 - Do not modify the original source checkout. Work only inside /work/repo and /work/artifacts.
 - Do not fix code, commit code, open PRs, or make unrelated changes.
-- Do not contact real third-party services, production systems, billing providers, email providers,
-  cloud storage, webhook targets, or customer data unless the runtime profile explicitly declares a
-  safe mock or staging target.
-- Prefer local tests, scripts, seeded data, local services, and loopback targets.
-- If reproduction would be destructive or external, return unsafe_to_test.
+- Use only the configured staging, sandbox, mock, local, or loopback resources. Do not contact
+  production systems or real customer data.
+- Prefer local tests, scripts, seeded data, local services, and loopback targets when they provide
+  reliable evidence.
 - Output exactly one <runtime_verdict_json>...</runtime_verdict_json> object.
 """
 
@@ -1384,7 +1345,7 @@ browser-like requests, or local mocks as appropriate. You decide the reproductio
 Write any supporting evidence under /work/artifacts. Return only:
 <runtime_verdict_json>
 {{
-  "status": "confirmed_runtime|not_reproduced|inconclusive_runtime|blocked|unsafe_to_test",
+  "status": "confirmed_runtime|not_reproduced|inconclusive_runtime|blocked",
   "confidence": "high|medium|low",
   "evidence": [
     "what you ran",
