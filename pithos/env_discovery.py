@@ -31,7 +31,8 @@ SOURCE_EXTENSIONS = {
 }
 MAX_SOURCE_FILES = 500
 MAX_FILE_BYTES = 512 * 1024
-REQUIRED_ENV_SOURCES = {"env_example", "github_actions"}
+AGENT_RUNTIME_SOURCE = "agent_runtime"
+REQUIRED_ENV_SOURCES = {"env_example", "github_actions", AGENT_RUNTIME_SOURCE}
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ENV_ASSIGN_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
@@ -188,6 +189,25 @@ def collect_env_hints(repo: Path) -> EnvHintReport:
     )
 
 
+def env_hint_report_from_agent_audit(audit: dict[str, Any]) -> EnvHintReport:
+    """Normalize agent-classified runtime env audit output into env hints."""
+    hints: list[EnvHint] = []
+    for item in _audit_required_items(audit):
+        name = _audit_item_name(item)
+        if not name or not is_env_name(name):
+            continue
+        hints.append(
+            EnvHint(
+                name=name,
+                source=AGENT_RUNTIME_SOURCE,
+                path=_audit_item_path(item),
+                confidence=_audit_item_confidence(item),
+                evidence=_audit_item_evidence(item),
+            )
+        )
+    return EnvHintReport(hints=_dedupe_hints(hints))
+
+
 def env_names_from_examples(repo: Path) -> list[str]:
     """Return env var names declared in example env files."""
     return sorted({hint.name for hint in _env_example_hints(repo.resolve(), [])})
@@ -297,6 +317,47 @@ def _source_paths(repo: Path) -> Iterable[Path]:
         if not path.is_file() or path.suffix not in SOURCE_EXTENSIONS:
             continue
         yield path
+
+
+def _audit_required_items(audit: dict[str, Any]) -> Iterable[Any]:
+    for key in ("required_env", "required", "env"):
+        value = audit.get(key)
+        if isinstance(value, list):
+            return value
+    return []
+
+
+def _audit_item_name(item: Any) -> str | None:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        value = item.get("name") or item.get("variable") or item.get("env")
+        return str(value) if value else None
+    return None
+
+
+def _audit_item_path(item: Any) -> str:
+    if not isinstance(item, dict):
+        return "ENV-AUDIT.json"
+    sources = item.get("sources") or item.get("source_files") or item.get("files")
+    if isinstance(sources, list) and sources:
+        return str(sources[0])
+    value = item.get("path") or item.get("source") or "ENV-AUDIT.json"
+    return str(value)
+
+
+def _audit_item_confidence(item: Any) -> str:
+    if not isinstance(item, dict):
+        return "medium"
+    value = str(item.get("confidence") or "medium").lower()
+    return value if value in {"high", "medium", "low"} else "medium"
+
+
+def _audit_item_evidence(item: Any) -> str | None:
+    if not isinstance(item, dict):
+        return None
+    value = item.get("reason") or item.get("evidence") or item.get("why")
+    return str(value)[:240] if value else None
 
 
 def _safe_source_evidence(match: str) -> str:

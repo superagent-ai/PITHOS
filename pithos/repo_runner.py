@@ -161,6 +161,8 @@ def _json_candidates(text: str) -> list[tuple[Any, str]]:
 
 
 def _expected_json_shape(tag: str) -> type | None:
+    if tag == "env_audit_json":
+        return dict
     if tag == "findings_json":
         return list
     if tag == "triage_json":
@@ -175,6 +177,8 @@ def _matches_expected_json(value: Any, expected: type | None, tag: str) -> bool:
         return all(isinstance(item, dict) for item in value)
     if tag == "triage_json":
         return isinstance(value.get("findings"), list)
+    if tag == "env_audit_json":
+        return isinstance(value.get("required_env"), list)
     return True
 
 
@@ -246,6 +250,49 @@ Return only:
 <threat_model_markdown>
 ...markdown...
 </threat_model_markdown>
+"""
+
+
+def _env_audit_prompt(repo_meta: dict[str, Any], stack: dict[str, Any]) -> str:
+    return f"""\
+Determine the environment variables required to run the repository mounted read-only at {REPO_MOUNT}
+as a meaningful local/staging application, not merely to compile a public page.
+
+Repository metadata:
+{json.dumps(repo_meta, indent=2)}
+
+Detected stack hints:
+{json.dumps(stack, indent=2)}
+
+Inspect source and configuration only. Do not execute project code. Decide which env vars a user
+would need to configure for the app's primary runtime functionality to work in local/staging,
+including auth/session, database, first-party integrations, webhooks, billing if it is part of the
+product, scheduled/background workflows, and worker/sandbox callbacks that the app itself invokes.
+Use package scripts, app framework config, middleware, root layouts, server/client initialization
+code, app route handlers, workflow/worker definitions, .env.example, docs, and CI configuration as
+evidence.
+
+Exclude variables only when they are clearly unrelated to running the application: tests/fixtures,
+lint/build tooling, CI/deploy metadata, analytics or observability that safely degrades, source-map
+upload settings, alternate provider fallbacks not used by the primary configured path, or
+vulnerability verification personas.
+
+For each required variable, include:
+- name
+- confidence: high|medium|low
+- reason: one sentence explaining why app runtime needs it
+- sources: list of repo-relative evidence files
+
+Return only:
+<env_audit_json>
+{{ "required_env": [ ... ], "optional_env": [ ... ], "summary": {{ ... }} }}
+</env_audit_json>
+<env_audit_markdown>
+...human-readable markdown...
+</env_audit_markdown>
+
+The <env_audit_json> tag is mandatory. If no variables are required to boot, return
+{{ "required_env": [], "optional_env": [], "summary": {{ "required": 0 }} }}.
 """
 
 
@@ -354,6 +401,30 @@ The <triage_json> tag is mandatory. If there are no findings, return
 
 def _repair_prompt(tag: str, previous_text: str, context: dict[str, Any] | None = None) -> str:
     context_text = json.dumps(context or {}, indent=2)
+    if tag == "env_audit_json":
+        return f"""\
+The previous runtime environment audit did not emit the required machine-readable artifact.
+Reformat the previous answer into the exact artifacts below. Use only the previous answer and
+context; do not invent required env vars that were not stated.
+
+Context:
+<context_json>
+{context_text}
+</context_json>
+
+Previous answer:
+<previous_answer>
+{previous_text}
+</previous_answer>
+
+Return only:
+<env_audit_json>
+{{ "required_env": [ ... ], "optional_env": [ ... ], "summary": {{ ... }} }}
+</env_audit_json>
+<env_audit_markdown>
+...human-readable markdown summary...
+</env_audit_markdown>
+"""
     if tag == "findings_json":
         return f"""\
 The previous static vulnerability scan did not emit the required machine-readable artifact.
@@ -404,6 +475,92 @@ Return only:
 </triage_markdown>
 """
     raise ValueError(f"unsupported repair tag: {tag}")
+
+
+async def run_repo_env_audit(
+    *,
+    repo_path: Path,
+    provider: str,
+    model: str,
+    agent_env: dict[str, str],
+    results_dir: Path,
+    pi_config_dir: Path | None = None,
+    sandbox_mode: str = "docker",
+    out_dir: Path | None = None,
+    event_sink: EventSinkLike = NULL_EVENT_SINK,
+) -> dict[str, Any]:
+    repo_path = repo_path.resolve()
+    backend = create_execution_backend(sandbox_mode)
+    out_dir = out_dir or allocate_repo_run_dir(results_dir, repo_path)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    repo_meta = {"path": str(repo_path), **_git_metadata(repo_path)}
+    stack = _detect_stack(repo_path)
+
+    audit_text, err = await _run_stage(
+        prompt=_env_audit_prompt(repo_meta, stack),
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        container_name=f"repo_{_safe_repo_name(repo_path)}_env",
+        transcript_path=out_dir / "env_audit_transcript.jsonl",
+        progress_prefix="[repo:env]",
+        primary_tag="env_audit_json",
+        allow_web=False,
+        backend=backend,
+        event_sink=event_sink,
+    )
+    audit_value, _audit_source = _extract_json_artifact(audit_text, "env_audit_json")
+    if audit_value is _MISSING or not isinstance(audit_value, dict):
+        repair_text, repair_err = await _run_stage(
+            prompt=_repair_prompt(
+                "env_audit_json",
+                audit_text,
+                {"repo": repo_meta, "stack": stack, "transport_error": err},
+            ),
+            provider=provider,
+            model=model,
+            agent_env=agent_env,
+            repo_path=repo_path,
+            pi_config_dir=pi_config_dir,
+            container_name=f"repo_{_safe_repo_name(repo_path)}_env_repair",
+            transcript_path=out_dir / "env_audit_repair_transcript.jsonl",
+            progress_prefix="[repo:env:repair]",
+            primary_tag="env_audit_json",
+            allow_web=False,
+            tools=[],
+            backend=backend,
+            event_sink=event_sink,
+        )
+        repaired_value, _repaired_source = _extract_json_artifact(repair_text, "env_audit_json")
+        if repaired_value is _MISSING or not isinstance(repaired_value, dict):
+            errors = [item for item in (err, repair_err, "env_audit: missing artifact") if item]
+            audit_value = {"required_env": [], "optional_env": [], "summary": {}, "errors": errors}
+        else:
+            audit_text = repair_text
+            audit_value = repaired_value
+    elif err:
+        audit_value = {**audit_value, "errors": [err]}
+
+    audit_markdown = parse_xml_tag(audit_text, "env_audit_markdown") or env_audit_markdown(
+        audit_value
+    )
+    _write(
+        out_dir / "ENV-AUDIT.json",
+        json.dumps(audit_value, indent=2),
+        event_sink=event_sink,
+        stage="repo:env",
+        artifact_type="env_audit_json",
+    )
+    _write(
+        out_dir / "ENV-AUDIT.md",
+        audit_markdown,
+        event_sink=event_sink,
+        stage="repo:env",
+        artifact_type="env_audit_markdown",
+    )
+    return audit_value
 
 
 async def _run_stage(
@@ -765,6 +922,27 @@ async def run_repo_static(
         errors=errors,
         elapsed_s=elapsed,
     )
+
+
+def env_audit_markdown(audit: dict[str, Any]) -> str:
+    lines = ["# Runtime Environment Audit", ""]
+    required = audit.get("required_env") if isinstance(audit.get("required_env"), list) else []
+    if required:
+        lines += ["## Required", ""]
+        for item in required:
+            if isinstance(item, str):
+                lines.append(f"- `{item}`")
+            elif isinstance(item, dict):
+                name = item.get("name") or item.get("variable") or item.get("env")
+                reason = item.get("reason") or item.get("evidence")
+                suffix = f" - {reason}" if reason else ""
+                lines.append(f"- `{name}`{suffix}")
+    else:
+        lines.append("No required runtime environment variables were identified.")
+    if audit.get("errors"):
+        lines += ["", "## Errors", ""]
+        lines.extend(f"- {error}" for error in audit["errors"])
+    return "\n".join(lines)
 
 
 def _run_markdown(summary: dict[str, Any]) -> str:

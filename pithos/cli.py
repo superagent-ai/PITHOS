@@ -16,7 +16,13 @@ from urllib.parse import urlparse
 
 from .events import event_mode_from_env, make_event_sink
 from .exec_backend import SANDBOX_MODES
-from .repo_runner import DEFAULT_REPO_VOTES, allocate_repo_run_dir, run_repo_static
+from .env_discovery import env_hint_report_from_agent_audit
+from .repo_runner import (
+    DEFAULT_REPO_VOTES,
+    allocate_repo_run_dir,
+    run_repo_env_audit,
+    run_repo_static,
+)
 from .repo_source import DEFAULT_REPO_CACHE, redact_secrets, resolve_repo_source
 from .runtime_template import generate_runtime_profile_template, write_runtime_profile_template
 from .runtime_verifier import run_runtime_preflight, run_verify_repo
@@ -335,7 +341,23 @@ def _cmd_run(args: argparse.Namespace) -> int:
             allocate_repo_run_dir(args.results_dir, repo_path) if args.execute_app else None
         )
         runtime_preflight = None
+        env_audit_report = None
         if args.execute_app:
+            if args.runtime_profile is None:
+                env_audit = asyncio.run(
+                    run_repo_env_audit(
+                        repo_path=repo_path,
+                        provider=args.provider,
+                        model=args.model,
+                        agent_env=agent_env,
+                        results_dir=args.results_dir,
+                        pi_config_dir=pi_config_dir,
+                        sandbox_mode=args.sandbox_mode,
+                        out_dir=run_out_dir,
+                        event_sink=event_sink,
+                    )
+                )
+                env_audit_report = env_hint_report_from_agent_audit(env_audit)
             runtime_preflight = run_runtime_preflight(
                 repo_path=repo_path,
                 profile_path=args.runtime_profile,
@@ -347,6 +369,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 agent_env=agent_env,
                 pi_config_dir=pi_config_dir,
                 sandbox_mode=args.sandbox_mode,
+                env_audit_report=env_audit_report,
                 event_sink=event_sink,
             )
         scan = asyncio.run(
@@ -380,6 +403,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             pi_config_dir=pi_config_dir,
             sandbox_mode=args.sandbox_mode,
             preflight_result=runtime_preflight,
+            env_audit_report=env_audit_report,
             event_sink=event_sink,
         )
     except KeyboardInterrupt:

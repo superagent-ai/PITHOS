@@ -77,6 +77,42 @@ def test_run_stage_returns_assistant_text_when_tag_missing(tmp_path):
     assert events[0]["stage"] == "repo:scan"
 
 
+def test_run_repo_env_audit_writes_artifacts(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "package.json").write_text('{"scripts":{"dev":"next dev"}}\n')
+
+    async def fake_stage(**kwargs):
+        assert kwargs["progress_prefix"] == "[repo:env]"
+        return (
+            "<env_audit_json>"
+            '{"required_env":[{"name":"PITHOS_TEST_BOOT_URL","confidence":"high",'
+            '"reason":"required for app startup","sources":["app/layout.tsx"]}],'
+            '"optional_env":[],"summary":{"required":1}}'
+            "</env_audit_json>\n"
+            "<env_audit_markdown>\n# Runtime Env\n</env_audit_markdown>",
+            None,
+        )
+
+    monkeypatch.setattr(repo_runner, "_run_stage", fake_stage)
+
+    audit = asyncio.run(
+        repo_runner.run_repo_env_audit(
+            repo_path=repo,
+            provider="openai",
+            model="gpt-5.5",
+            agent_env={},
+            results_dir=tmp_path / "results",
+            out_dir=tmp_path / "results" / "app" / "run",
+        )
+    )
+
+    out_dir = tmp_path / "results" / "app" / "run"
+    assert audit["required_env"][0]["name"] == "PITHOS_TEST_BOOT_URL"
+    assert json.loads((out_dir / "ENV-AUDIT.json").read_text()) == audit
+    assert (out_dir / "ENV-AUDIT.md").read_text().startswith("# Runtime Env")
+
+
 def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkeypatch):
     repo = tmp_path / "app"
     repo.mkdir()

@@ -356,6 +356,88 @@ def test_run_passes_live_verification_flags(tmp_path, monkeypatch):
     assert call_order == ["preflight", "scan", "verify"]
 
 
+def test_run_audits_env_before_inferred_runtime_preflight(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    triage_dir = tmp_path / "results" / "repo" / "ts"
+    triage_dir.mkdir(parents=True)
+    (triage_dir / "TRIAGE.json").write_text('{"findings":[]}\n')
+    call_order = []
+
+    class Source:
+        original = str(repo)
+        path = repo
+        cloned = False
+        auth_used = False
+        ref = None
+
+    class ScanResult:
+        status = "completed"
+        findings = []
+        triage = {"findings": []}
+        out_dir = triage_dir
+        errors = []
+        advisory_report = SimpleNamespace(advisories=[], status="completed")
+
+    class VerifyResult:
+        status = "completed"
+
+    class PreflightResult:
+        out_dir = triage_dir / "verify"
+
+    async def fake_env_audit(**kwargs):
+        call_order.append("env_audit")
+        assert kwargs["out_dir"] == triage_dir
+        return {
+            "required_env": [
+                {
+                    "name": "PITHOS_TEST_AGENT_REQUIRED",
+                    "reason": "required to boot",
+                    "sources": ["app/layout.tsx"],
+                }
+            ]
+        }
+
+    def fake_preflight(**kwargs):
+        call_order.append("preflight")
+        assert kwargs["env_audit_report"].required_names() == ["PITHOS_TEST_AGENT_REQUIRED"]
+        return PreflightResult()
+
+    async def fake_scan(**kwargs):
+        call_order.append("scan")
+        return ScanResult()
+
+    def fake_verify(**kwargs):
+        call_order.append("verify")
+        assert kwargs["env_audit_report"].required_names() == ["PITHOS_TEST_AGENT_REQUIRED"]
+        return VerifyResult()
+
+    monkeypatch.setattr(cli, "_resolve_agent_env", lambda provider, pi_config_dir=None: ({}, None))
+    monkeypatch.setattr(cli, "_provider_auth_status", lambda provider, pi_config_dir=None: True)
+    monkeypatch.setattr(cli, "resolve_repo_source", lambda *a, **k: Source())
+    monkeypatch.setattr(cli, "allocate_repo_run_dir", lambda results_dir, repo_path: triage_dir)
+    monkeypatch.setattr(cli, "run_repo_env_audit", fake_env_audit)
+    monkeypatch.setattr(cli, "run_runtime_preflight", fake_preflight)
+    monkeypatch.setattr(cli, "run_repo_static", fake_scan)
+    monkeypatch.setattr(cli, "run_verify_repo", fake_verify)
+
+    rc = cli.main(
+        [
+            "run",
+            str(repo),
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4-5",
+            "--execute-app",
+            "--allow-inferred-runtime",
+        ]
+    )
+
+    assert rc == 0
+    assert call_order == ["env_audit", "preflight", "scan", "verify"]
+
+
 def test_runtime_init_dry_run_prints_template(tmp_path, capsys):
     repo = tmp_path / "repo"
     repo.mkdir()

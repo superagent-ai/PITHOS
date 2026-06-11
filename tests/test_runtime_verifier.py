@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from pithos import runtime_plugins
 from pithos.events import EventSink
+from pithos.env_discovery import env_hint_report_from_agent_audit
 from pithos.runtime_artifacts import RuntimeFinding
 from pithos.runtime_profile import AppRuntimeProfile, load_runtime_profile
 from pithos.runtime_verifier import run_runtime_preflight, run_verify_repo
@@ -308,6 +309,49 @@ const database = process.env.PITHOS_TEST_RUNTIME_DATABASE_URL;
     assert (
         "`PITHOS_TEST_RUNTIME_TOKEN` - detected from github_actions:.github/workflows/ci.yml"
     ) in setup
+
+
+def test_runtime_preflight_uses_agent_env_audit_for_inferred_profiles(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "package.json").write_text(
+        '{"scripts":{"dev":"next dev"}}\n',
+        encoding="utf-8",
+    )
+    (repo / ".env.example").write_text(
+        "PITHOS_TEST_PLACEHOLDER_ONLY=placeholder\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("PITHOS_TEST_AGENT_REQUIRED", raising=False)
+    out_dir = tmp_path / "results" / "app" / "run" / "verify"
+    env_audit_report = env_hint_report_from_agent_audit(
+        {
+            "required_env": [
+                {
+                    "name": "PITHOS_TEST_AGENT_REQUIRED",
+                    "confidence": "high",
+                    "reason": "required by app startup",
+                    "sources": ["app/layout.tsx"],
+                }
+            ]
+        }
+    )
+
+    result = run_runtime_preflight(
+        repo_path=repo,
+        results_dir=out_dir,
+        execute_app=True,
+        allow_inferred_runtime=True,
+        provider="test-provider",
+        model="test-model",
+        sandbox_mode="local",
+        env_audit_report=env_audit_report,
+    )
+
+    assert result.preflight["required_env"] == ["PITHOS_TEST_AGENT_REQUIRED"]
+    assert result.preflight["missing_env"] == ["PITHOS_TEST_AGENT_REQUIRED"]
+    assert result.preflight["env_discovery"]["agent_runtime_audit"] is True
+    assert result.profile.required_env == ["PITHOS_TEST_AGENT_REQUIRED"]
 
 
 def test_live_verify_rejects_env_files(tmp_path):

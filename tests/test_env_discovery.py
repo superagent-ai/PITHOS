@@ -4,7 +4,11 @@
 
 import pytest
 
-from pithos.env_discovery import collect_env_hints, env_names_from_examples
+from pithos.env_discovery import (
+    collect_env_hints,
+    env_hint_report_from_agent_audit,
+    env_names_from_examples,
+)
 
 
 def test_collect_env_hints_from_examples_ci_and_source(tmp_path):
@@ -134,3 +138,33 @@ def test_collect_env_hints_ignores_symlinked_workflow_directory(tmp_path):
     report = collect_env_hints(repo)
 
     assert "PITHOS_TEST_OUTSIDE_WORKFLOW_DIR" not in report.observed_names()
+
+
+def test_env_hint_report_from_agent_audit_requires_agent_classified_names():
+    report = env_hint_report_from_agent_audit(
+        {
+            "required_env": [
+                {
+                    "name": "PITHOS_TEST_BOOT_DATABASE_URL",
+                    "confidence": "high",
+                    "reason": "Supabase client initializes during app layout.",
+                    "sources": ["lib/supabase/client.ts"],
+                },
+                {
+                    "variable": "NODE_ENV",
+                    "reason": "generic runtime noise should be ignored",
+                },
+                "PITHOS_TEST_BOOT_SECRET",
+            ],
+            "optional_env": [{"name": "PITHOS_TEST_OPTIONAL_WEBHOOK"}],
+        }
+    )
+
+    assert report.required_names() == [
+        "PITHOS_TEST_BOOT_DATABASE_URL",
+        "PITHOS_TEST_BOOT_SECRET",
+    ]
+    sources = report.sources_by_name()
+    assert sources["PITHOS_TEST_BOOT_DATABASE_URL"][0]["source"] == "agent_runtime"
+    assert sources["PITHOS_TEST_BOOT_DATABASE_URL"][0]["path"] == "lib/supabase/client.ts"
+    assert "PITHOS_TEST_OPTIONAL_WEBHOOK" not in report.observed_names()

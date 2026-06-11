@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .events import NULL_EVENT_SINK, EventSinkLike, artifact_data
-from .env_discovery import collect_env_hints
+from .env_discovery import EnvHintReport, collect_env_hints
 from .repo_runner import _safe_repo_name
 from .runtime_artifacts import RuntimeFinding, RuntimeVerdict, write_runtime_json
 from .runtime_plugins import select_plugin
@@ -67,6 +67,7 @@ def run_runtime_preflight(
     agent_env: dict[str, str] | None = None,
     pi_config_dir: Path | None = None,
     sandbox_mode: str | None = None,
+    env_audit_report: EnvHintReport | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> RuntimePreflightResult:
     """Run runtime setup checks without requiring static triage artifacts."""
@@ -81,6 +82,7 @@ def run_runtime_preflight(
         agent_env=agent_env,
         pi_config_dir=pi_config_dir,
         sandbox_mode=sandbox_mode,
+        env_audit_report=env_audit_report,
         event_sink=event_sink,
         emit_events=True,
     )
@@ -101,6 +103,7 @@ def run_verify_repo(
     pi_config_dir: Path | None = None,
     sandbox_mode: str | None = None,
     preflight_result: RuntimePreflightResult | None = None,
+    env_audit_report: EnvHintReport | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> RuntimeVerifyResult:
     start = time.time()
@@ -133,6 +136,7 @@ def run_verify_repo(
             agent_env=agent_env,
             pi_config_dir=pi_config_dir,
             sandbox_mode=sandbox_mode,
+            env_audit_report=env_audit_report,
             event_sink=event_sink,
             emit_events=False,
         )
@@ -239,6 +243,7 @@ def _run_runtime_preflight(
     agent_env: dict[str, str] | None,
     pi_config_dir: Path | None,
     sandbox_mode: str | None,
+    env_audit_report: EnvHintReport | None,
     event_sink: EventSinkLike,
     emit_events: bool,
 ) -> RuntimePreflightResult:
@@ -264,6 +269,7 @@ def _run_runtime_preflight(
         provider=provider,
         model=model,
         sandbox_mode=sandbox_mode,
+        env_audit_report=env_audit_report,
     )
     profile = _profile_with_runtime_context(
         profile,
@@ -325,9 +331,15 @@ def _profile_with_runtime_context(
     environment = dict(profile.environment)
     if preflight["sandbox_backend"] in {"docker", "local"}:
         environment["sandbox"] = preflight["sandbox_backend"]
+    required_env = (
+        list(preflight.get("required_env") or profile.required_env)
+        if profile.inferred
+        else profile.required_env
+    )
     return replace(
         profile,
         environment=environment,
+        required_env=sorted(set(required_env)),
         verification={
             **profile.verification,
             "execute_app": execute_app,
@@ -486,11 +498,16 @@ def _environment_preflight(
     provider: str | None,
     model: str | None,
     sandbox_mode: str | None,
+    env_audit_report: EnvHintReport | None,
 ) -> dict[str, Any]:
-    required = required_env_names(profile)
+    deterministic_report = collect_env_hints(profile.repo_path)
+    required = _preflight_required_env(profile, env_audit_report)
     missing = [name for name in required if not os.environ.get(name)]
-    env_report = collect_env_hints(profile.repo_path)
-    env_sources = _env_sources(required, profile, env_report.sources_by_name())
+    env_sources = _env_sources(
+        required,
+        profile,
+        _merged_env_sources(deterministic_report, env_audit_report),
+    )
     issues: list[str] = []
     warnings: list[str] = []
     raw_backend = runtime_sandbox_backend_value(profile, default=sandbox_mode)
@@ -547,9 +564,10 @@ def _environment_preflight(
         "missing_env": missing,
         "env_sources": env_sources,
         "env_discovery": {
-            "scanned_files": env_report.scanned_files,
-            "skipped_files": env_report.skipped_files,
-            "errors": env_report.errors,
+            "scanned_files": deterministic_report.scanned_files,
+            "skipped_files": deterministic_report.skipped_files,
+            "errors": deterministic_report.errors,
+            "agent_runtime_audit": bool(env_audit_report),
         },
         "env_files": profile.env_files,
         "issues": issues,
@@ -569,6 +587,30 @@ def _environment_preflight(
             "command": bool(has_agent_command),
         },
     }
+
+
+def _preflight_required_env(
+    profile: AppRuntimeProfile,
+    env_audit_report: EnvHintReport | None,
+) -> list[str]:
+    if profile.inferred and env_audit_report and env_audit_report.required_names():
+        return env_audit_report.required_names()
+    return required_env_names(profile)
+
+
+def _merged_env_sources(
+    deterministic_report: EnvHintReport,
+    env_audit_report: EnvHintReport | None,
+) -> dict[str, list[dict[str, str]]]:
+    merged = deterministic_report.sources_by_name()
+    if not env_audit_report:
+        return merged
+    for name, sources in env_audit_report.sources_by_name().items():
+        existing = merged.setdefault(name, [])
+        for source in sources:
+            if source not in existing:
+                existing.append(source)
+    return {name: merged[name] for name in sorted(merged)}
 
 
 def _write_setup_guide(path: Path, profile: AppRuntimeProfile, preflight: dict[str, Any]) -> None:
