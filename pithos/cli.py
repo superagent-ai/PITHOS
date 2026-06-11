@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .events import event_mode_from_env, make_event_sink
 from .exec_backend import SANDBOX_MODES
 from .repo_runner import DEFAULT_REPO_VOTES, run_repo_static
 from .repo_source import DEFAULT_REPO_CACHE, redact_secrets, resolve_repo_source
@@ -132,6 +133,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--provider", default=os.environ.get("PITHOS_PROVIDER", DEFAULT_PROVIDER))
     p_run.add_argument("--model", default=os.environ.get("PITHOS_MODEL"))
     p_run.add_argument(
+        "--events",
+        choices=("none", "jsonl"),
+        default=event_mode_from_env(),
+        help="Emit live machine-readable events on stdout as JSONL",
+    )
+    p_run.add_argument(
         "--pi-config-dir",
         type=Path,
         default=sandbox.resolve_pi_config_dir(),
@@ -249,6 +256,13 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    try:
+        event_sink = make_event_sink(args.events)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    out = sys.stderr if event_sink.enabled else sys.stdout
+
     if not args.model:
         print("error: --model required (or set PITHOS_MODEL)", file=sys.stderr)
         return 1
@@ -284,22 +298,37 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 1
 
     allow_web = _resolve_web_flag(args)
-    print("PITHOS run")
+    event_sink.emit(
+        "run_started",
+        {
+            "repo": str(repo_path.resolve()),
+            "source": source.original,
+            "cloned": source.cloned,
+            "provider": args.provider,
+            "model": args.model,
+            "sandbox_mode": args.sandbox_mode,
+            "advisories": args.advisories,
+            "web": allow_web,
+            "execute_app": args.execute_app,
+            "results_dir": str(args.results_dir),
+        },
+    )
+    print("PITHOS run", file=out)
     if source.cloned:
-        print(f"  source:      {source.original}")
-        print(f"  checkout:    {repo_path}")
-        print(f"  auth:        {'token' if source.auth_used else 'git/default'}")
-    print(f"  repo:        {repo_path.resolve()}")
-    print(f"  provider:    {args.provider}")
-    print(f"  model:       {args.model}")
-    print(f"  sandbox:     {args.sandbox_mode}")
+        print(f"  source:      {source.original}", file=out)
+        print(f"  checkout:    {repo_path}", file=out)
+        print(f"  auth:        {'token' if source.auth_used else 'git/default'}", file=out)
+    print(f"  repo:        {repo_path.resolve()}", file=out)
+    print(f"  provider:    {args.provider}", file=out)
+    print(f"  model:       {args.model}", file=out)
+    print(f"  sandbox:     {args.sandbox_mode}", file=out)
     if pi_config_dir:
-        print(f"  pi config:   {pi_config_dir}")
-    print(f"  advisories:  {args.advisories}")
-    print(f"  web:         {allow_web}")
-    print(f"  live verify: {args.execute_app}")
-    print(f"  results:     {args.results_dir}")
-    print()
+        print(f"  pi config:   {pi_config_dir}", file=out)
+    print(f"  advisories:  {args.advisories}", file=out)
+    print(f"  web:         {allow_web}", file=out)
+    print(f"  live verify: {args.execute_app}", file=out)
+    print(f"  results:     {args.results_dir}", file=out)
+    print(file=out)
 
     try:
         scan = asyncio.run(
@@ -315,6 +344,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 allow_web=allow_web,
                 collect_advisories=args.advisories,
                 sandbox_mode=args.sandbox_mode,
+                event_sink=event_sink,
             )
         )
         verify = run_verify_repo(
@@ -330,32 +360,48 @@ def _cmd_run(args: argparse.Namespace) -> int:
             agent_env=agent_env,
             pi_config_dir=pi_config_dir,
             sandbox_mode=args.sandbox_mode,
+            event_sink=event_sink,
         )
     except KeyboardInterrupt:
         raise
     except Exception as e:
+        event_sink.emit(
+            "run_failed",
+            {"error_type": type(e).__name__, "error": redact_secrets(str(e))},
+        )
         print(
             f"error: PITHOS run failed: {type(e).__name__}: {redact_secrets(str(e))}",
             file=sys.stderr,
         )
         return 1
 
-    print("PITHOS summary")
-    print(f"  static status:       {scan.status}")
+    event_sink.emit(
+        "run_finished",
+        {
+            "status": scan.status,
+            "verify_status": verify.status,
+            "artifacts_dir": str(scan.out_dir),
+            "candidate_findings": len(scan.findings),
+            "errors": scan.errors,
+        },
+    )
+    print("PITHOS summary", file=out)
+    print(f"  static status:       {scan.status}", file=out)
     print(
         "  advisories:          "
         f"{len(scan.advisory_report.advisories)} "
-        f"({scan.advisory_report.status})"
+        f"({scan.advisory_report.status})",
+        file=out,
     )
-    print(f"  candidate findings:  {len(scan.findings)}")
+    print(f"  candidate findings:  {len(scan.findings)}", file=out)
     triaged = scan.triage.get("findings", [])
-    print(f"  triaged findings:    {len(triaged) if isinstance(triaged, list) else 0}")
-    print(f"  verify status:       {verify.status}")
-    print(f"  artifacts:           {scan.out_dir}/")
+    print(f"  triaged findings:    {len(triaged) if isinstance(triaged, list) else 0}", file=out)
+    print(f"  verify status:       {verify.status}", file=out)
+    print(f"  artifacts:           {scan.out_dir}/", file=out)
     if scan.errors:
-        print("  errors:")
+        print("  errors:", file=out)
         for err in scan.errors:
-            print(f"    - {err}")
+            print(f"    - {err}", file=out)
     return 0 if scan.status == "completed" else 2
 
 

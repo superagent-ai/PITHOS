@@ -1,0 +1,99 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+"""Coverage for the Pi agent JSON event bridge."""
+
+import asyncio
+from io import StringIO
+import json
+
+from pithos import agent
+from pithos.events import EventSink
+
+
+class FakeStdout:
+    def __init__(self, events):
+        self._lines = [json.dumps(event).encode() + b"\n" for event in events]
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self._lines:
+            raise StopAsyncIteration
+        return self._lines.pop(0)
+
+
+class FakeStderr:
+    async def read(self):
+        return b""
+
+
+class FakeProcess:
+    def __init__(self, events):
+        self.stdout = FakeStdout(events)
+        self.stderr = FakeStderr()
+        self.returncode = None
+
+    def terminate(self):
+        self.returncode = 0
+
+    async def wait(self):
+        self.returncode = 0
+        return 0
+
+
+def test_run_agent_process_emits_pi_and_tool_events(tmp_path, monkeypatch):
+    events = [
+        {"type": "session", "id": "session-1"},
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "toolCall",
+                        "id": "tool-1",
+                        "name": "read",
+                        "arguments": {"path": "/repo/app.py"},
+                    }
+                ],
+            },
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "toolResult",
+                "content": [{"type": "text", "text": "result"}],
+            },
+        },
+        {"type": "agent_end", "status": "ok"},
+    ]
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        return FakeProcess(events)
+
+    monkeypatch.setattr(agent.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    stream = StringIO()
+    sink = EventSink(stream, run_id="run-1")
+
+    result = asyncio.run(
+        agent.run_agent_process(
+            "inspect",
+            command_prefix=["pi"],
+            provider="openai",
+            model="gpt-5.5",
+            transcript_path=str(tmp_path / "transcript.jsonl"),
+            progress_prefix="[repo:scan]",
+            event_sink=sink,
+        )
+    )
+
+    emitted = [json.loads(line) for line in stream.getvalue().splitlines()]
+    assert result.session_id == "session-1"
+    assert result.result_message == {"type": "agent_end", "status": "ok"}
+    assert [event["type"] for event in emitted].count("pi_event") == 4
+    assert any(event["type"] == "pi_session" for event in emitted)
+    assert any(event["type"] == "agent_message" for event in emitted)
+    assert any(event["type"] == "agent_tool_call" for event in emitted)
+    assert any(event["type"] == "agent_tool_result" for event in emitted)
+    assert all(event["stage"] == "repo:scan" for event in emitted)

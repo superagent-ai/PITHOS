@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CLI coverage for the public PITHOS surface."""
 
+import json
 from types import SimpleNamespace
 
 import yaml
@@ -141,6 +142,64 @@ def test_run_passes_sandbox_mode(tmp_path, monkeypatch):
     )
 
     assert rc == 0
+
+
+def test_run_events_jsonl_keeps_stdout_machine_readable(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    triage_dir = tmp_path / "results" / "repo" / "ts"
+    triage_dir.mkdir(parents=True)
+    (triage_dir / "TRIAGE.json").write_text('{"findings":[]}\n')
+
+    class Source:
+        original = str(repo)
+        path = repo
+        cloned = False
+        auth_used = False
+        ref = None
+
+    class ScanResult:
+        status = "completed"
+        findings = []
+        triage = {"findings": []}
+        out_dir = triage_dir
+        errors = []
+        advisory_report = SimpleNamespace(advisories=[], status="completed")
+
+    class VerifyResult:
+        status = "completed_static_only"
+
+    async def fake_scan(**kwargs):
+        kwargs["event_sink"].emit("stage_started", {"name": "fake"}, stage="repo:fake")
+        return ScanResult()
+
+    monkeypatch.setattr(cli, "_resolve_agent_env", lambda provider, pi_config_dir=None: ({}, None))
+    monkeypatch.setattr(cli, "_provider_auth_status", lambda provider, pi_config_dir=None: True)
+    monkeypatch.setattr(cli, "resolve_repo_source", lambda *a, **k: Source())
+    monkeypatch.setattr(cli, "run_repo_static", fake_scan)
+    monkeypatch.setattr(cli, "run_verify_repo", lambda **kwargs: VerifyResult())
+
+    rc = cli.main(
+        [
+            "run",
+            str(repo),
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4-5",
+            "--events",
+            "jsonl",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    events = [json.loads(line) for line in captured.out.splitlines()]
+    assert rc == 0
+    assert "PITHOS run" not in captured.out
+    assert "PITHOS run" in captured.err
+    assert events[0]["type"] == "run_started"
+    assert any(event["type"] == "stage_started" for event in events)
+    assert events[-1]["type"] == "run_finished"
 
 
 def test_run_can_disable_advisories(tmp_path, monkeypatch):
