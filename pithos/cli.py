@@ -16,10 +16,10 @@ from urllib.parse import urlparse
 
 from .events import event_mode_from_env, make_event_sink
 from .exec_backend import SANDBOX_MODES
-from .repo_runner import DEFAULT_REPO_VOTES, run_repo_static
+from .repo_runner import DEFAULT_REPO_VOTES, allocate_repo_run_dir, run_repo_static
 from .repo_source import DEFAULT_REPO_CACHE, redact_secrets, resolve_repo_source
 from .runtime_template import generate_runtime_profile_template, write_runtime_profile_template
-from .runtime_verifier import run_verify_repo
+from .runtime_verifier import run_runtime_preflight, run_verify_repo
 from . import sandbox
 
 
@@ -331,6 +331,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
     print(file=out)
 
     try:
+        run_out_dir = (
+            allocate_repo_run_dir(args.results_dir, repo_path) if args.execute_app else None
+        )
+        runtime_preflight = None
+        if args.execute_app:
+            runtime_preflight = run_runtime_preflight(
+                repo_path=repo_path,
+                profile_path=args.runtime_profile,
+                results_dir=run_out_dir / "verify" if run_out_dir else None,
+                execute_app=args.execute_app,
+                allow_inferred_runtime=args.allow_inferred_runtime,
+                provider=args.provider,
+                model=args.model,
+                agent_env=agent_env,
+                pi_config_dir=pi_config_dir,
+                sandbox_mode=args.sandbox_mode,
+                event_sink=event_sink,
+            )
         scan = asyncio.run(
             run_repo_static(
                 repo_path=repo_path,
@@ -344,6 +362,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 allow_web=allow_web,
                 collect_advisories=args.advisories,
                 sandbox_mode=args.sandbox_mode,
+                out_dir=run_out_dir,
                 event_sink=event_sink,
             )
         )
@@ -360,6 +379,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             agent_env=agent_env,
             pi_config_dir=pi_config_dir,
             sandbox_mode=args.sandbox_mode,
+            preflight_result=runtime_preflight,
             event_sink=event_sink,
         )
     except KeyboardInterrupt:

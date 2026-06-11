@@ -33,6 +33,7 @@ def test_run_orchestrates_scan_then_verify(tmp_path, monkeypatch):
     triage_dir = tmp_path / "results" / "repo" / "ts"
     triage_dir.mkdir(parents=True)
     (triage_dir / "TRIAGE.json").write_text('{"findings":[]}\n')
+    call_order = []
 
     class Source:
         original = str(repo)
@@ -53,22 +54,31 @@ def test_run_orchestrates_scan_then_verify(tmp_path, monkeypatch):
         status = "completed"
 
     async def fake_scan(**kwargs):
+        call_order.append("scan")
         assert kwargs["provider"] == "anthropic"
         assert kwargs["allow_web"] is False
         assert kwargs["collect_advisories"] is True
         assert kwargs["sandbox_mode"] == "docker"
+        assert kwargs["out_dir"] is None
         return ScanResult()
 
     def fake_verify(**kwargs):
+        call_order.append("verify")
         assert kwargs["triage_path"] == triage_dir / "TRIAGE.json"
         assert kwargs["results_dir"] == triage_dir / "verify"
         assert kwargs["execute_app"] is False
         assert kwargs["sandbox_mode"] == "docker"
+        assert kwargs["preflight_result"] is None
         return VerifyResult()
 
     monkeypatch.setattr(cli, "_resolve_agent_env", lambda provider, pi_config_dir=None: ({}, None))
     monkeypatch.setattr(cli, "_provider_auth_status", lambda provider, pi_config_dir=None: True)
     monkeypatch.setattr(cli, "resolve_repo_source", lambda *a, **k: Source())
+    monkeypatch.setattr(
+        cli,
+        "run_runtime_preflight",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("unexpected preflight")),
+    )
     monkeypatch.setattr(cli, "run_repo_static", fake_scan)
     monkeypatch.setattr(cli, "run_verify_repo", fake_verify)
 
@@ -86,6 +96,7 @@ def test_run_orchestrates_scan_then_verify(tmp_path, monkeypatch):
     )
 
     assert rc == 0
+    assert call_order == ["scan", "verify"]
 
 
 def test_run_passes_sandbox_mode(tmp_path, monkeypatch):
@@ -262,6 +273,7 @@ def test_run_passes_live_verification_flags(tmp_path, monkeypatch):
     triage_dir = tmp_path / "results" / "repo" / "ts"
     triage_dir.mkdir(parents=True)
     (triage_dir / "TRIAGE.json").write_text('{"findings":[]}\n')
+    call_order = []
 
     class Source:
         original = str(repo)
@@ -281,10 +293,28 @@ def test_run_passes_live_verification_flags(tmp_path, monkeypatch):
     class VerifyResult:
         status = "completed"
 
+    class PreflightResult:
+        out_dir = triage_dir / "verify"
+
     async def fake_scan(**kwargs):
+        call_order.append("scan")
+        assert kwargs["out_dir"] == triage_dir
         return ScanResult()
 
+    def fake_preflight(**kwargs):
+        call_order.append("preflight")
+        assert kwargs["repo_path"] == repo
+        assert kwargs["execute_app"] is True
+        assert kwargs["profile_path"] == profile
+        assert kwargs["results_dir"] == triage_dir / "verify"
+        assert kwargs["allow_inferred_runtime"] is True
+        assert kwargs["provider"] == "anthropic"
+        assert kwargs["model"] == "claude-sonnet-4-5"
+        assert kwargs["sandbox_mode"] == "docker"
+        return PreflightResult()
+
     def fake_verify(**kwargs):
+        call_order.append("verify")
         assert kwargs["execute_app"] is True
         assert kwargs["profile_path"] == profile
         assert kwargs["finding_ids"] == ["F001", "F002"]
@@ -292,11 +322,14 @@ def test_run_passes_live_verification_flags(tmp_path, monkeypatch):
         assert kwargs["provider"] == "anthropic"
         assert kwargs["model"] == "claude-sonnet-4-5"
         assert kwargs["sandbox_mode"] == "docker"
+        assert kwargs["preflight_result"].out_dir == triage_dir / "verify"
         return VerifyResult()
 
     monkeypatch.setattr(cli, "_resolve_agent_env", lambda provider, pi_config_dir=None: ({}, None))
     monkeypatch.setattr(cli, "_provider_auth_status", lambda provider, pi_config_dir=None: True)
     monkeypatch.setattr(cli, "resolve_repo_source", lambda *a, **k: Source())
+    monkeypatch.setattr(cli, "allocate_repo_run_dir", lambda results_dir, repo_path: triage_dir)
+    monkeypatch.setattr(cli, "run_runtime_preflight", fake_preflight)
     monkeypatch.setattr(cli, "run_repo_static", fake_scan)
     monkeypatch.setattr(cli, "run_verify_repo", fake_verify)
 
@@ -320,6 +353,7 @@ def test_run_passes_live_verification_flags(tmp_path, monkeypatch):
     )
 
     assert rc == 0
+    assert call_order == ["preflight", "scan", "verify"]
 
 
 def test_runtime_init_dry_run_prints_template(tmp_path, capsys):

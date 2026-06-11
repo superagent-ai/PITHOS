@@ -45,6 +45,46 @@ class RuntimeVerifyResult:
         return "completed"
 
 
+@dataclass(frozen=True)
+class RuntimePreflightResult:
+    repo_path: Path
+    out_dir: Path
+    profile: AppRuntimeProfile
+    preflight: dict[str, Any]
+    elapsed_s: float
+
+
+def run_runtime_preflight(
+    *,
+    repo_path: Path,
+    profile_path: Path | None = None,
+    results_dir: Path | None = None,
+    execute_app: bool = False,
+    allow_inferred_runtime: bool = False,
+    provider: str | None = None,
+    model: str | None = None,
+    agent_env: dict[str, str] | None = None,
+    pi_config_dir: Path | None = None,
+    sandbox_mode: str | None = None,
+    event_sink: EventSinkLike = NULL_EVENT_SINK,
+) -> RuntimePreflightResult:
+    """Run runtime setup checks without requiring static triage artifacts."""
+    return _run_runtime_preflight(
+        repo_path=repo_path,
+        profile_path=profile_path,
+        results_dir=results_dir,
+        execute_app=execute_app,
+        allow_inferred_runtime=allow_inferred_runtime,
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        pi_config_dir=pi_config_dir,
+        sandbox_mode=sandbox_mode,
+        event_sink=event_sink,
+        emit_events=True,
+    )
+
+
 def run_verify_repo(
     *,
     triage_path: Path,
@@ -59,14 +99,17 @@ def run_verify_repo(
     agent_env: dict[str, str] | None = None,
     pi_config_dir: Path | None = None,
     sandbox_mode: str | None = None,
+    preflight_result: RuntimePreflightResult | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> RuntimeVerifyResult:
     start = time.time()
     triage_file = _resolve_triage_file(triage_path)
     repo = (repo_path or _repo_from_summary(triage_file) or Path.cwd()).expanduser().resolve()
-    profile = load_runtime_profile(repo, profile_path)
-    out_dir = results_dir or triage_file.parent / "runtime"
+    out_dir = results_dir or (preflight_result.out_dir if preflight_result else None)
+    out_dir = out_dir or triage_file.parent / "runtime"
     out_dir.mkdir(parents=True, exist_ok=True)
+    if preflight_result is not None:
+        execute_app = bool(preflight_result.preflight.get("execute_app", execute_app))
     event_sink.emit(
         "runtime_verification_started",
         {
@@ -77,52 +120,24 @@ def run_verify_repo(
         },
         stage="runtime",
     )
-    preflight = _environment_preflight(
-        profile,
-        execute_app=execute_app,
-        allow_inferred_runtime=allow_inferred_runtime,
-        provider=provider,
-        model=model,
-        sandbox_mode=sandbox_mode,
-    )
-    if execute_app and not preflight["ready"]:
-        _write_setup_guide(out_dir / "RUNTIME-SETUP.md", profile, preflight)
-        event_sink.emit(
-            "artifact_written",
-            artifact_data(out_dir / "RUNTIME-SETUP.md", artifact_type="runtime_setup"),
-            stage="runtime",
+    if preflight_result is None:
+        preflight_result = _run_runtime_preflight(
+            repo_path=repo,
+            profile_path=profile_path,
+            results_dir=out_dir,
+            execute_app=execute_app,
+            allow_inferred_runtime=allow_inferred_runtime,
+            provider=provider,
+            model=model,
+            agent_env=agent_env,
+            pi_config_dir=pi_config_dir,
+            sandbox_mode=sandbox_mode,
+            event_sink=event_sink,
+            emit_events=False,
         )
-    _write_runtime_artifact(
-        out_dir / "environment-summary.json",
-        preflight,
-        event_sink=event_sink,
-        stage="runtime",
-        artifact_type="runtime_environment_summary",
-    )
-
-    agent_config = {}
-    if execute_app and provider and model:
-        agent_config = {
-            "runner": "pi",
-            "provider": provider,
-            "model": model,
-            "pi_config_dir": str(pi_config_dir) if pi_config_dir else None,
-            "auth_env_keys": sorted((agent_env or {}).keys()),
-        }
-    environment = dict(profile.environment)
-    if preflight["sandbox_backend"] in {"docker", "local"}:
-        environment["sandbox"] = preflight["sandbox_backend"]
-    profile = replace(
-        profile,
-        environment=environment,
-        verification={
-            **profile.verification,
-            "execute_app": execute_app,
-            "allow_inferred_runtime": allow_inferred_runtime,
-            "preflight": preflight,
-            "agent": {**dict(profile.verification.get("agent") or {}), **agent_config},
-        },
-    )
+    profile = preflight_result.profile
+    preflight = preflight_result.preflight
+    repo = preflight_result.repo_path
     findings = _load_merged_findings(triage_file)
     if finding_ids:
         wanted = set(finding_ids)
@@ -208,6 +223,141 @@ def run_verify_repo(
         profile=profile,
         verdicts=verdicts,
         elapsed_s=elapsed,
+    )
+
+
+def _run_runtime_preflight(
+    *,
+    repo_path: Path,
+    profile_path: Path | None,
+    results_dir: Path | None,
+    execute_app: bool,
+    allow_inferred_runtime: bool,
+    provider: str | None,
+    model: str | None,
+    agent_env: dict[str, str] | None,
+    pi_config_dir: Path | None,
+    sandbox_mode: str | None,
+    event_sink: EventSinkLike,
+    emit_events: bool,
+) -> RuntimePreflightResult:
+    start = time.time()
+    repo = Path(repo_path).expanduser().resolve()
+    profile = load_runtime_profile(repo, profile_path)
+    out_dir = results_dir or default_results_dir(repo)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if emit_events:
+        event_sink.emit(
+            "runtime_preflight_started",
+            {
+                "repo": str(repo),
+                "results_dir": str(out_dir),
+                "execute_app": execute_app,
+            },
+            stage="runtime",
+        )
+    preflight = _environment_preflight(
+        profile,
+        execute_app=execute_app,
+        allow_inferred_runtime=allow_inferred_runtime,
+        provider=provider,
+        model=model,
+        sandbox_mode=sandbox_mode,
+    )
+    profile = _profile_with_runtime_context(
+        profile,
+        preflight,
+        execute_app=execute_app,
+        allow_inferred_runtime=allow_inferred_runtime,
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        pi_config_dir=pi_config_dir,
+    )
+    _write_runtime_preflight_artifacts(
+        out_dir,
+        profile,
+        preflight,
+        execute_app=execute_app,
+        event_sink=event_sink,
+    )
+    elapsed = time.time() - start
+    if emit_events:
+        event_sink.emit(
+            "runtime_preflight_finished",
+            {
+                "ready": preflight["ready"],
+                "issues": len(preflight["issues"]),
+                "elapsed_s": elapsed,
+            },
+            stage="runtime",
+        )
+    return RuntimePreflightResult(
+        repo_path=repo,
+        out_dir=out_dir,
+        profile=profile,
+        preflight=preflight,
+        elapsed_s=elapsed,
+    )
+
+
+def _profile_with_runtime_context(
+    profile: AppRuntimeProfile,
+    preflight: dict[str, Any],
+    *,
+    execute_app: bool,
+    allow_inferred_runtime: bool,
+    provider: str | None,
+    model: str | None,
+    agent_env: dict[str, str] | None,
+    pi_config_dir: Path | None,
+) -> AppRuntimeProfile:
+    agent_config = {}
+    if execute_app and provider and model:
+        agent_config = {
+            "runner": "pi",
+            "provider": provider,
+            "model": model,
+            "pi_config_dir": str(pi_config_dir) if pi_config_dir else None,
+            "auth_env_keys": sorted((agent_env or {}).keys()),
+        }
+    environment = dict(profile.environment)
+    if preflight["sandbox_backend"] in {"docker", "local"}:
+        environment["sandbox"] = preflight["sandbox_backend"]
+    return replace(
+        profile,
+        environment=environment,
+        verification={
+            **profile.verification,
+            "execute_app": execute_app,
+            "allow_inferred_runtime": allow_inferred_runtime,
+            "preflight": preflight,
+            "agent": {**dict(profile.verification.get("agent") or {}), **agent_config},
+        },
+    )
+
+
+def _write_runtime_preflight_artifacts(
+    out_dir: Path,
+    profile: AppRuntimeProfile,
+    preflight: dict[str, Any],
+    *,
+    execute_app: bool,
+    event_sink: EventSinkLike,
+) -> None:
+    if execute_app and not preflight["ready"]:
+        _write_setup_guide(out_dir / "RUNTIME-SETUP.md", profile, preflight)
+        event_sink.emit(
+            "artifact_written",
+            artifact_data(out_dir / "RUNTIME-SETUP.md", artifact_type="runtime_setup"),
+            stage="runtime",
+        )
+    _write_runtime_artifact(
+        out_dir / "environment-summary.json",
+        preflight,
+        event_sink=event_sink,
+        stage="runtime",
+        artifact_type="runtime_environment_summary",
     )
 
 
