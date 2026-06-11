@@ -15,7 +15,7 @@ def test_sandbox_uses_explicit_env_and_runs_install(tmp_path, monkeypatch):
     profile = AppRuntimeProfile(
         repo_path=repo,
         install_command=f"python -c \"import os; open('{marker}', 'w').write(os.environ['FROM_FILE'])\"",
-        environment={"sandbox": "subprocess"},
+        environment={"sandbox": "local"},
         env_files=[".env.test"],
         env={"INLINE_VALUE": "inline", "FROM_FILE": "${FROM_FILE}"},
         required_env=["REQUIRED_TOKEN"],

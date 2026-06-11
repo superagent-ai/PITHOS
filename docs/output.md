@@ -76,6 +76,10 @@ verification:
   execute_app: true
 ```
 
+`environment.sandbox` accepts `docker` or `local`. Docker is isolated and remains
+the default; local runs setup commands and live verification agents directly in
+the current environment, so use it only inside a disposable outer sandbox.
+
 Secret values should come from the shell, CI secret store, or Cursor-style
 environment secrets. The profile should name variables, not contain secret
 values.

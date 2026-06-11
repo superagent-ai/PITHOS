@@ -152,8 +152,9 @@ def main(argv: list[str] | None = None) -> int:
         choices=SANDBOX_MODES,
         default=os.environ.get("PITHOS_SANDBOX_MODE", DEFAULT_SANDBOX_MODE),
         help=(
-            "Static agent isolation mode: docker runs agents in containers; "
-            "local runs pi directly and trusts the outer environment"
+            "Sandbox mode for static scan and live verification: docker runs agents "
+            "and app commands in containers; local runs them directly and trusts the "
+            "outer environment"
         ),
     )
     p_run.add_argument("--votes", type=int, default=DEFAULT_REPO_VOTES)
@@ -358,6 +359,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             model=args.model,
             agent_env=agent_env,
             pi_config_dir=pi_config_dir,
+            sandbox_mode=args.sandbox_mode,
             event_sink=event_sink,
         )
     except KeyboardInterrupt:

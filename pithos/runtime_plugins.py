@@ -12,13 +12,14 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
 import time
 import urllib.request
 from pathlib import Path
 from typing import Protocol
 
 from . import agent_image, docker_ops, sandbox as agent_sandbox
-from .agent import parse_xml_tag, run_agent
+from .agent import parse_xml_tag, run_agent, run_agent_process
 from .events import NULL_EVENT_SINK
 from .runtime_artifacts import (
     RUNTIME_BLOCKED,
@@ -946,6 +947,34 @@ class LiveAgentVerifier:
             return self._blocked(finding, plan, "verification agent provider/model is missing")
         with EphemeralAppSandbox(self.profile, finding_dir) as app:
             assert app.repo_copy is not None
+            assert app.root is not None
+            transcript = finding_dir / "live-agent-transcript.jsonl"
+            if app.backend == "local":
+                result = asyncio.run(
+                    run_agent_process(
+                        _localize_live_agent_paths(
+                            _live_agent_prompt(self.profile, finding),
+                            repo_path=app.repo_copy,
+                            artifacts_path=finding_dir,
+                        ),
+                        command_prefix=["pi"],
+                        provider=provider,
+                        model=model,
+                        session_dir=str(app.root / ".pi-sessions"),
+                        cwd=str(app.root),
+                        env=_local_pi_env(app, agent_cfg),
+                        transcript_path=str(transcript),
+                        progress_prefix=f"[verify {finding.id}]",
+                        tools=["read", "bash"],
+                        system_prompt=_localize_live_agent_paths(
+                            _live_agent_system_prompt(),
+                            repo_path=app.repo_copy,
+                            artifacts_path=finding_dir,
+                        ),
+                        event_sink=getattr(self, "event_sink", NULL_EVENT_SINK),
+                    )
+                )
+                return self._verdict_from_agent_result(finding, finding_dir, plan, result)
             mounts = agent_sandbox.provider_mounts(
                 Path(str(agent_cfg["pi_config_dir"])) if agent_cfg.get("pi_config_dir") else None
             )
@@ -968,7 +997,6 @@ class LiveAgentVerifier:
                 mounts=mounts,
             )
             try:
-                transcript = finding_dir / "live-agent-transcript.jsonl"
                 result = asyncio.run(
                     run_agent(
                         _live_agent_prompt(self.profile, finding),
@@ -984,6 +1012,15 @@ class LiveAgentVerifier:
                 )
             finally:
                 docker_ops.rm(container)
+        return self._verdict_from_agent_result(finding, finding_dir, plan, result)
+
+    def _verdict_from_agent_result(
+        self,
+        finding: RuntimeFinding,
+        finding_dir: Path,
+        plan: VerificationPlan,
+        result,
+    ) -> RuntimeVerdict:
         output = result.find_tagged_message("runtime_verdict_json")
         (finding_dir / "live-agent-output.txt").write_text(
             result.last_assistant_message or output,
@@ -1221,6 +1258,30 @@ def _unsafe_without_mock(profile: AppRuntimeProfile, finding: RuntimeFinding) ->
         if any(needle in text for needle in needles) and not profile.mocks.get(mock_name):
             return True
     return False
+
+
+def _local_pi_env(app: EphemeralAppSandbox, agent_cfg: dict[str, object]) -> dict[str, str]:
+    env = app.env()
+    env["PI_OFFLINE"] = "1"
+    env["PI_SKIP_VERSION_CHECK"] = "1"
+    env["PI_TELEMETRY"] = "0"
+    if agent_cfg.get("pi_config_dir"):
+        assert app.root is not None
+        pi_config_dir = Path(str(agent_cfg["pi_config_dir"]))
+        target = app.root / "home" / ".pi" / "agent"
+        target.mkdir(parents=True, exist_ok=True)
+        for name in ("auth.json", "models.json"):
+            source = pi_config_dir / name
+            if source.is_file():
+                shutil.copy2(source, target / name)
+        env["HOME"] = str(app.root / "home")
+    return env
+
+
+def _localize_live_agent_paths(text: str, *, repo_path: Path, artifacts_path: Path) -> str:
+    return text.replace("/work/repo", str(repo_path)).replace(
+        "/work/artifacts", str(artifacts_path)
+    )
 
 
 def _extract_verdict_payload(text: str) -> dict[str, object] | None:
