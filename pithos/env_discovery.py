@@ -31,6 +31,7 @@ SOURCE_EXTENSIONS = {
 }
 MAX_SOURCE_FILES = 500
 MAX_FILE_BYTES = 512 * 1024
+REQUIRED_ENV_SOURCES = {"env_example", "github_actions"}
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ENV_ASSIGN_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
@@ -132,6 +133,16 @@ class EnvHintReport:
     errors: list[str] = field(default_factory=list)
 
     def required_names(self) -> list[str]:
+        """Return env vars that should block runtime startup if missing.
+
+        Source-code references alone are too broad: optional integrations,
+        tests, deploy hooks, and feature-specific routes often read env vars
+        that are not needed to boot the app. Treat source matches as evidence
+        for review/provenance, and require only contract-like sources.
+        """
+        return sorted({hint.name for hint in self.hints if hint.source in REQUIRED_ENV_SOURCES})
+
+    def observed_names(self) -> list[str]:
         return sorted({hint.name for hint in self.hints})
 
     def sources_by_name(self) -> dict[str, list[dict[str, str]]]:
@@ -148,6 +159,7 @@ class EnvHintReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "required_env": self.required_names(),
+            "observed_env": self.observed_names(),
             "sources": self.sources_by_name(),
             "hints": [hint.to_dict() for hint in self.hints],
             "scanned_files": self.scanned_files,

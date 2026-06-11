@@ -103,7 +103,7 @@ jobs:
     template = generate_runtime_profile_template(repo)
     data = yaml.safe_load(template.content)
 
-    assert "PITHOS_TEST_DATABASE_URL" in data["required_env"]
+    assert "PITHOS_TEST_DATABASE_URL" not in data["required_env"]
     assert "PITHOS_TEST_PAYMENT_SECRET" in data["required_env"]
     assert "PITHOS_TEST_PUBLIC_ORIGIN" in data["required_env"]
     assert "Added env vars discovered from" in "\n".join(template.warnings)

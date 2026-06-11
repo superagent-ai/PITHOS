@@ -50,12 +50,12 @@ const nodeEnv = process.env.NODE_ENV;
 
     assert report.required_names() == [
         "PITHOS_TEST_API_TOKEN",
-        "PITHOS_TEST_DATABASE_URL",
         "PITHOS_TEST_PUBLIC_URL",
-        "PITHOS_TEST_PYTHON_SECRET",
         "PITHOS_TEST_STAGE",
-        "PITHOS_TEST_WEBHOOK_SECRET",
     ]
+    assert "PITHOS_TEST_DATABASE_URL" in report.observed_names()
+    assert "PITHOS_TEST_PYTHON_SECRET" in report.observed_names()
+    assert "PITHOS_TEST_WEBHOOK_SECRET" in report.observed_names()
     assert env_names_from_examples(repo) == ["PITHOS_TEST_PUBLIC_URL"]
     sources = report.sources_by_name()
     assert sources["PITHOS_TEST_API_TOKEN"][0]["source"] == "github_actions"

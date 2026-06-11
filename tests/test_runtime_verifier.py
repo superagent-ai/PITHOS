@@ -277,7 +277,10 @@ env:
     src = repo / "src"
     src.mkdir()
     (src / "server.ts").write_text(
-        "const database = process.env.PITHOS_TEST_RUNTIME_DATABASE_URL;\n",
+        """
+const token = process.env.PITHOS_TEST_RUNTIME_TOKEN;
+const database = process.env.PITHOS_TEST_RUNTIME_DATABASE_URL;
+""",
         encoding="utf-8",
     )
     for name in ("PITHOS_TEST_RUNTIME_TOKEN", "PITHOS_TEST_RUNTIME_DATABASE_URL"):
@@ -296,11 +299,11 @@ env:
     setup = (out_dir / "RUNTIME-SETUP.md").read_text(encoding="utf-8")
 
     assert result.preflight["ready"] is False
-    assert "PITHOS_TEST_RUNTIME_DATABASE_URL" in result.preflight["required_env"]
+    assert "PITHOS_TEST_RUNTIME_DATABASE_URL" not in result.preflight["required_env"]
     assert "PITHOS_TEST_RUNTIME_TOKEN" in result.preflight["missing_env"]
-    assert (
-        result.preflight["env_sources"]["PITHOS_TEST_RUNTIME_DATABASE_URL"][0]["path"]
-        == "src/server.ts"
+    assert any(
+        source["source"] == "source" and source["path"] == "src/server.ts"
+        for source in result.preflight["env_sources"]["PITHOS_TEST_RUNTIME_TOKEN"]
     )
     assert (
         "`PITHOS_TEST_RUNTIME_TOKEN` - detected from github_actions:.github/workflows/ci.yml"
