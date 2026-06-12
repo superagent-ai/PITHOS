@@ -554,7 +554,7 @@ def _environment_preflight(
         )
     if execute_app and computer_use_mode == COMPUTER_USE_DAYTONA:
         if backend != "local":
-            warnings.append(
+            issues.append(
                 "Daytona computer use controls the outer Superagent desktop; use "
                 "--sandbox-mode local so live agents can run the generated cu-* commands "
                 "in that environment"

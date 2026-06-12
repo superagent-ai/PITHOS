@@ -23,6 +23,7 @@ from .agent import parse_xml_tag, run_agent, run_agent_process
 from .computer_use import (
     COMPUTER_USE_DAYTONA,
     COMPUTER_USE_NONE,
+    DAYTONA_COMMANDS,
     computer_use_agent_env,
     install_computer_use_commands,
     normalize_computer_use_mode,
@@ -1048,6 +1049,25 @@ class LiveAgentVerifier:
             )
         verdict = _verdict_from_payload(finding, plan, verdict_data, plugin=self.name)
         verdict.artifacts["transcript"] = str(finding_dir / "live-agent-transcript.jsonl")
+        if _profile_computer_use_mode(self.profile) == COMPUTER_USE_DAYTONA and not (
+            _agent_result_has_daytona_command(result)
+        ):
+            return RuntimeVerdict(
+                finding_id=finding.id,
+                title=finding.title,
+                plugin=self.name,
+                status=RUNTIME_BLOCKED,
+                confidence="low",
+                evidence=[
+                    "Daytona computer use was requested, but the live-agent transcript did not "
+                    "include a bash tool call invoking any cu-* command.",
+                    "The verifier requires computer-use evidence before accepting a Daytona "
+                    "live-agent verdict.",
+                ],
+                error="missing Daytona computer-use evidence",
+                artifacts={"transcript": str(finding_dir / "live-agent-transcript.jsonl")},
+                plan=plan.to_dict(),
+            )
         return verdict
 
     def _blocked(
@@ -1280,6 +1300,25 @@ def _localize_live_agent_paths(text: str, *, repo_path: Path, artifacts_path: Pa
     )
 
 
+def _agent_result_has_daytona_command(result) -> bool:
+    for msg in getattr(result, "messages", []) or []:
+        if msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "toolCall":
+                continue
+            if block.get("name") != "bash":
+                continue
+            args = block.get("arguments")
+            command = args.get("command") if isinstance(args, dict) else ""
+            if any(cmd in str(command) for cmd in DAYTONA_COMMANDS):
+                return True
+    return False
+
+
 def _extract_verdict_payload(text: str) -> dict[str, object] | None:
     raw = parse_xml_tag(text, "runtime_verdict_json") or text.strip()
     if raw.startswith("```"):
@@ -1359,8 +1398,11 @@ Daytona Computer Use:
 - Do not start Xvfb, XFCE, x11vnc, noVNC, or a nested Daytona sandbox yourself.
 - Use bash-accessible local commands to control the existing desktop:
   `cu-info`, `cu-screenshot`, `cu-click`, `cu-type`, `cu-key`, `cu-scroll`, and `cu-drag`.
-- Take a screenshot before and after desktop actions, and use the image evidence to decide
-  whether the action affected the expected screen.
+- Your first bash actions must run `cu-info` and `cu-screenshot` before reading source, installing
+  dependencies, running tests, or writing reproduction scripts.
+- Take another screenshot after desktop/UI actions, and use the image evidence to decide whether the
+  action affected the expected screen.
+- Include the `cu-*` commands you ran and their artifact paths in the final runtime verdict evidence.
 - Treat coordinates as screenshot/API-space coordinates when display scaling is reported.
 - If UI actions do not affect the expected screen, check `DISPLAY`, run `cu-info`, and use
   diagnostics such as `xdpyinfo` before trying more actions.

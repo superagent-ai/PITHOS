@@ -273,15 +273,35 @@ def test_runtime_preflight_records_daytona_computer_use(tmp_path):
         allow_inferred_runtime=True,
         provider="test-provider",
         model="test-model",
-        sandbox_mode="docker",
+        sandbox_mode="local",
         computer_use="daytona",
     )
 
     assert result.preflight["computer_use"] == "daytona"
+    assert result.preflight["ready"] is True
     assert result.preflight["computer_use_daytona"]["local_api_url"] == DAYTONA_LOCAL_API_URL
     assert "cu-screenshot" in result.preflight["computer_use_daytona"]["commands"]
     assert result.profile.verification["computer_use"] == "daytona"
-    assert any("Daytona computer use controls the outer" in w for w in result.preflight["warnings"])
+
+
+def test_runtime_preflight_rejects_daytona_without_local_runtime(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    out_dir = tmp_path / "results" / "app" / "run" / "verify"
+
+    result = run_runtime_preflight(
+        repo_path=repo,
+        results_dir=out_dir,
+        execute_app=True,
+        allow_inferred_runtime=True,
+        provider="test-provider",
+        model="test-model",
+        sandbox_mode="docker",
+        computer_use="daytona",
+    )
+
+    assert result.preflight["ready"] is False
+    assert any("Daytona computer use controls the outer" in i for i in result.preflight["issues"])
 
 
 def test_runtime_preflight_reports_discovered_env_sources(tmp_path, monkeypatch):
@@ -709,11 +729,23 @@ environment:
             {
                 "status": "not_reproduced",
                 "confidence": "high",
-                "evidence": ["ran Daytona computer-use verification"],
+                "evidence": ["ran cu-info and cu-screenshot before verification"],
             }
         )
         return SimpleNamespace(
             error=None,
+            messages=[
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "name": "bash",
+                            "arguments": {"command": "cu-info && cu-screenshot before.png"},
+                        }
+                    ],
+                }
+            ],
             last_assistant_message=payload,
             find_tagged_message=lambda _tag: payload,
         )
@@ -738,6 +770,85 @@ environment:
     assert result.status == "completed"
     assert result.verdicts[0].status == "not_reproduced"
     assert summary["environment"]["computer_use"] == "daytona"
+
+
+def test_daytona_computer_use_blocks_live_agent_without_cu_evidence(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    profile = repo / ".pithos" / "runtime.yaml"
+    profile.parent.mkdir()
+    profile.write_text(
+        """
+verification:
+  execute_app: true
+environment:
+  sandbox: local
+""",
+        encoding="utf-8",
+    )
+    results = tmp_path / "results" / "app" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    (results / "VULN-FINDINGS.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "F001",
+                    "title": "Generic live authorization bypass",
+                    "category": "authorization bypass",
+                    "files": ["src/server.ts"],
+                }
+            ]
+        )
+    )
+    (results / "TRIAGE.json").write_text(
+        json.dumps({"findings": [{"id": "F001", "title": "Generic live authorization bypass"}]})
+    )
+
+    async def fake_run_agent_process(prompt, **kwargs):
+        payload = json.dumps(
+            {
+                "status": "not_reproduced",
+                "confidence": "high",
+                "evidence": ["ran source-only verification"],
+            }
+        )
+        return SimpleNamespace(
+            error=None,
+            messages=[
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "name": "bash",
+                            "arguments": {"command": "npm test"},
+                        }
+                    ],
+                }
+            ],
+            last_assistant_message=payload,
+            find_tagged_message=lambda _tag: payload,
+        )
+
+    monkeypatch.setattr(runtime_plugins, "run_agent_process", fake_run_agent_process)
+    monkeypatch.setattr(
+        runtime_plugins.docker_ops,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker was called")),
+    )
+
+    result = run_verify_repo(
+        triage_path=results,
+        execute_app=True,
+        provider="anthropic",
+        model="claude-sonnet-4-5",
+        sandbox_mode="local",
+        computer_use="daytona",
+    )
+
+    assert result.verdicts[0].status == "blocked"
+    assert result.verdicts[0].error == "missing Daytona computer-use evidence"
 
 
 def test_verify_repo_confirms_polar_style_source_oracles(tmp_path):
