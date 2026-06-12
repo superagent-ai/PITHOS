@@ -184,9 +184,7 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
             )
         if prefix == "[repo:scan]":
             return (
-                "<findings_json>"
-                + _findings_json(title="Missing auth")
-                + "</findings_json>\n"
+                "<findings_json>" + _findings_json(title="Missing auth") + "</findings_json>\n"
                 "<findings_markdown>\n# Findings\n\nF001\n</findings_markdown>",
                 None,
             )
@@ -300,9 +298,7 @@ def test_run_repo_static_repairs_prose_only_scan_and_triage(tmp_path, monkeypatc
         if prefix == "[repo:scan:repair]":
             assert kwargs["tools"] == []
             return (
-                "<findings_json>"
-                + _findings_json(title="Missing auth")
-                + "</findings_json>"
+                "<findings_json>" + _findings_json(title="Missing auth") + "</findings_json>"
                 "<findings_markdown>F001 repaired.</findings_markdown>",
                 None,
             )
