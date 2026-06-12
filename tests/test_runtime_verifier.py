@@ -716,8 +716,12 @@ environment:
     monkeypatch.delenv("DAYTONA_JWT_TOKEN", raising=False)
 
     async def fake_run_agent_process(prompt, **kwargs):
-        assert kwargs["tools"] == ["read", "bash"]
+        assert kwargs["tools"] == ["bash"]
         assert "Daytona Computer Use" in kwargs["system_prompt"]
+        assert (
+            "Verification must happen only through these `cu-*` computer-use commands"
+            in kwargs["system_prompt"]
+        )
         assert "cu-screenshot" in kwargs["system_prompt"]
         assert "Do not start Xvfb" in kwargs["system_prompt"]
         assert kwargs["env"]["PITHOS_COMPUTER_USE"] == "daytona"
@@ -848,7 +852,91 @@ environment:
     )
 
     assert result.verdicts[0].status == "blocked"
-    assert result.verdicts[0].error == "missing Daytona computer-use evidence"
+    assert result.verdicts[0].error == "missing or invalid Daytona computer-use evidence"
+
+
+def test_daytona_computer_use_blocks_mixed_source_verification(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    profile = repo / ".pithos" / "runtime.yaml"
+    profile.parent.mkdir()
+    profile.write_text(
+        """
+verification:
+  execute_app: true
+environment:
+  sandbox: local
+""",
+        encoding="utf-8",
+    )
+    results = tmp_path / "results" / "app" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    (results / "VULN-FINDINGS.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "F001",
+                    "title": "Generic live authorization bypass",
+                    "category": "authorization bypass",
+                    "files": ["src/server.ts"],
+                }
+            ]
+        )
+    )
+    (results / "TRIAGE.json").write_text(
+        json.dumps({"findings": [{"id": "F001", "title": "Generic live authorization bypass"}]})
+    )
+
+    async def fake_run_agent_process(prompt, **kwargs):
+        payload = json.dumps(
+            {
+                "status": "not_reproduced",
+                "confidence": "high",
+                "evidence": ["ran screenshot and source verification"],
+            }
+        )
+        return SimpleNamespace(
+            error=None,
+            messages=[
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "name": "bash",
+                            "arguments": {"command": "cu-info && cu-screenshot before.png"},
+                        },
+                        {
+                            "type": "toolCall",
+                            "name": "bash",
+                            "arguments": {"command": "cat src/server.ts"},
+                        },
+                    ],
+                }
+            ],
+            last_assistant_message=payload,
+            find_tagged_message=lambda _tag: payload,
+        )
+
+    monkeypatch.setattr(runtime_plugins, "run_agent_process", fake_run_agent_process)
+    monkeypatch.setattr(
+        runtime_plugins.docker_ops,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker was called")),
+    )
+
+    result = run_verify_repo(
+        triage_path=results,
+        execute_app=True,
+        provider="anthropic",
+        model="claude-sonnet-4-5",
+        sandbox_mode="local",
+        computer_use="daytona",
+    )
+
+    assert result.verdicts[0].status == "blocked"
+    assert any("cat src/server.ts" in e for e in result.verdicts[0].evidence)
 
 
 def test_verify_repo_confirms_polar_style_source_oracles(tmp_path):
