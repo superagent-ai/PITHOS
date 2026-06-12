@@ -126,6 +126,10 @@ Artifacts are written under `results/<repo>/<timestamp>/`:
 - `verify/runtime-summary.json`
 - `run-summary.json`
 
+Each `VULN-FINDINGS.json` finding includes a `github_advisory` object shaped as
+a GitHub repository security advisory draft, with `summary`, `description`,
+`severity`, `cwe_ids`, `vulnerabilities`, and optional CVE/CVSS/credit fields.
+
 ## Notes
 
 - Target repositories are mounted read-only in Docker mode. Local sandbox mode

@@ -54,6 +54,33 @@ class RepoRunResult:
 
 _MISSING = object()
 
+_VALID_SEVERITIES = {"critical", "high", "medium", "low"}
+
+_GITHUB_ADVISORY_SCHEMA = """\
+For each finding, include a `github_advisory` object shaped like a GitHub repository security
+advisory draft:
+{
+  "summary": "short advisory title",
+  "description": "Markdown advisory body with Impact, Evidence, Attack Scenario, Remediation, and Assumptions sections",
+  "severity": "critical|high|medium|low",
+  "cvss_vector_string": null,
+  "cve_id": null,
+  "cwe_ids": ["CWE-..."],
+  "vulnerabilities": [
+    {
+      "package": {"ecosystem": "npm|pip|go|maven|rubygems|rust|composer|nuget|pub|swift|erlang|actions|other", "name": "package-or-repo-name"},
+      "vulnerable_version_range": null,
+      "patched_versions": null,
+      "vulnerable_functions": ["optional function or route names"]
+    }
+  ],
+  "credits": []
+}
+Use `cve_id: null` unless a CVE is already known. Use `cvss_vector_string: null` unless you can
+state a complete CVSS vector. For application/source findings without known affected versions, keep
+version fields null and use the repository package name with the closest ecosystem.
+"""
+
 
 def _safe_repo_name(path: Path) -> str:
     name = path.name or "repo"
@@ -174,12 +201,74 @@ def _matches_expected_json(value: Any, expected: type | None, tag: str) -> bool:
     if expected is not None and not isinstance(value, expected):
         return False
     if tag == "findings_json":
-        return all(isinstance(item, dict) for item in value)
+        return all(isinstance(item, dict) and _has_github_advisory(item) for item in value)
     if tag == "triage_json":
         return isinstance(value.get("findings"), list)
     if tag == "env_audit_json":
         return isinstance(value.get("required_env"), list)
     return True
+
+
+def _has_github_advisory(item: dict[str, Any]) -> bool:
+    advisory = item.get("github_advisory")
+    if not isinstance(advisory, dict):
+        return False
+    if not _nonempty_string(advisory.get("summary")):
+        return False
+    if not _nonempty_string(advisory.get("description")):
+        return False
+    severity = str(advisory.get("severity") or item.get("severity") or "").lower()
+    if severity not in _VALID_SEVERITIES and not _nonempty_string(
+        advisory.get("cvss_vector_string")
+    ):
+        return False
+    vulnerabilities = advisory.get("vulnerabilities")
+    if not isinstance(vulnerabilities, list) or not vulnerabilities:
+        return False
+    for vulnerability in vulnerabilities:
+        if not isinstance(vulnerability, dict):
+            return False
+        package = vulnerability.get("package")
+        if not isinstance(package, dict):
+            return False
+        if not _nonempty_string(package.get("ecosystem")):
+            return False
+        if "name" not in package:
+            return False
+    return True
+
+
+def _nonempty_string(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _normalize_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [_normalize_finding(finding) for finding in findings if _has_github_advisory(finding)]
+
+
+def _normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(finding)
+    advisory = dict(normalized["github_advisory"])
+    severity = str(advisory.get("severity") or normalized.get("severity") or "medium").lower()
+    if severity in _VALID_SEVERITIES:
+        advisory["severity"] = severity
+        normalized["severity"] = severity
+    if not normalized.get("summary"):
+        normalized["summary"] = advisory["summary"]
+    if not normalized.get("title"):
+        normalized["title"] = advisory["summary"]
+    advisory.setdefault("cvss_vector_string", None)
+    advisory.setdefault("cve_id", None)
+    advisory.setdefault("cwe_ids", [])
+    advisory.setdefault("credits", [])
+    for vulnerability in advisory.get("vulnerabilities", []):
+        if not isinstance(vulnerability, dict):
+            continue
+        vulnerability.setdefault("vulnerable_version_range", None)
+        vulnerability.setdefault("patched_versions", None)
+        vulnerability.setdefault("vulnerable_functions", [])
+    normalized["github_advisory"] = advisory
+    return normalized
 
 
 def _write(
@@ -326,6 +415,7 @@ context with reachability unknown.
 For each finding, include:
 - id: F001, F002, ...
 - title
+- summary: same short advisory title as github_advisory.summary
 - severity: critical|high|medium|low
 - confidence: high|medium|low
 - category
@@ -334,6 +424,9 @@ For each finding, include:
 - exploit_scenario: plausible attacker path
 - recommendation: remediation guidance (no patch)
 - assumptions: list of assumptions/unknowns
+- github_advisory: GitHub repository security advisory draft object
+
+{_GITHUB_ADVISORY_SCHEMA}
 
 Return only:
 <findings_json>
@@ -443,11 +536,13 @@ Previous answer:
 
 Return only:
 <findings_json>
-[ ... JSON array of findings ... ]
+[ ... JSON array of findings, each including github_advisory ... ]
 </findings_json>
 <findings_markdown>
 ...human-readable markdown summary...
 </findings_markdown>
+
+{_GITHUB_ADVISORY_SCHEMA}
 """
     if tag == "triage_json":
         return f"""\
@@ -773,6 +868,7 @@ async def run_repo_static(
             findings = repaired_value
     else:
         findings = findings_value
+    findings = _normalize_findings(findings)
     findings_markdown = parse_xml_tag(scan_text, "findings_markdown") or scan_text
     _write(
         out_dir / "VULN-FINDINGS.json",

@@ -10,32 +10,86 @@ from pithos import repo_runner
 from pithos.events import EventSink
 
 
+def _github_advisory_finding(
+    *, finding_id: str = "F001", title: str = "Missing auth", severity: str = "high"
+) -> dict:
+    return {
+        "id": finding_id,
+        "title": title,
+        "severity": severity,
+        "confidence": "high",
+        "category": "authorization bypass",
+        "files": ["app.ts"],
+        "evidence": ["app.ts exposes an admin action without an auth check"],
+        "exploit_scenario": "An unauthenticated attacker calls the admin action directly.",
+        "recommendation": "Require authentication before the admin action runs.",
+        "assumptions": [],
+        "github_advisory": {
+            "summary": title,
+            "description": (
+                "### Impact\nUnauthenticated users can reach an administrative action.\n\n"
+                "### Evidence\napp.ts lacks an auth check.\n\n"
+                "### Attack Scenario\nAn attacker calls the action directly.\n\n"
+                "### Remediation\nRequire authentication.\n\n"
+                "### Assumptions\nNone."
+            ),
+            "severity": severity,
+            "cvss_vector_string": None,
+            "cve_id": None,
+            "cwe_ids": ["CWE-306"],
+            "vulnerabilities": [
+                {
+                    "package": {"ecosystem": "npm", "name": "app"},
+                    "vulnerable_version_range": None,
+                    "patched_versions": None,
+                    "vulnerable_functions": ["admin_action"],
+                }
+            ],
+            "credits": [],
+        },
+    }
+
+
+def _findings_json(**kwargs) -> str:
+    return json.dumps([_github_advisory_finding(**kwargs)])
+
+
 def test_extract_json_accepts_fenced_payload():
+    payload = _findings_json(title="Missing auth")
     text = """\
 <findings_json>
 ```json
-[{"id": "F001", "title": "x"}]
+{payload}
 ```
 </findings_json>
-"""
-    assert repo_runner._extract_json(text, "findings_json", []) == [{"id": "F001", "title": "x"}]
+""".format(payload=payload)
+    assert repo_runner._extract_json(text, "findings_json", []) == [
+        _github_advisory_finding(title="Missing auth")
+    ]
+
+
+def test_extract_json_rejects_findings_without_github_advisory():
+    text = '<findings_json>[{"id": "F001", "title": "x"}]</findings_json>'
+
+    assert repo_runner._extract_json(text, "findings_json", []) == []
 
 
 def test_extract_json_recovers_missing_tag_payloads():
+    payload = _findings_json(title="Missing auth")
     findings_text = """\
 ## VULNERABILITY REPORT
 
 ```json
-[{"id": "F001", "title": "Missing auth", "severity": "high"}]
+{payload}
 ```
-"""
+""".format(payload=payload)
     triage_text = """\
 Triage result:
 {"findings":[{"id":"F001","verdict":"confirmed"}],"summary":{"confirmed":1}}
 """
 
     assert repo_runner._extract_json(findings_text, "findings_json", []) == [
-        {"id": "F001", "title": "Missing auth", "severity": "high"}
+        _github_advisory_finding(title="Missing auth")
     ]
     assert repo_runner._extract_json(triage_text, "triage_json", {}) == {
         "findings": [{"id": "F001", "verdict": "confirmed"}],
@@ -131,8 +185,8 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
         if prefix == "[repo:scan]":
             return (
                 "<findings_json>"
-                '[{"id":"F001","title":"Missing auth","severity":"high"}]'
-                "</findings_json>\n"
+                + _findings_json(title="Missing auth")
+                + "</findings_json>\n"
                 "<findings_markdown>\n# Findings\n\nF001\n</findings_markdown>",
                 None,
             )
@@ -172,7 +226,10 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     assert (result.out_dir / "THREAT_MODEL.md").read_text().startswith("# Threat Model")
     assert (result.out_dir / "DEPENDENCY-ADVISORIES.json").exists()
     assert (result.out_dir / "DEPENDENCY-ADVISORIES.md").exists()
-    assert json.loads((result.out_dir / "VULN-FINDINGS.json").read_text())[0]["severity"] == "high"
+    written_finding = json.loads((result.out_dir / "VULN-FINDINGS.json").read_text())[0]
+    assert written_finding["severity"] == "high"
+    assert written_finding["summary"] == "Missing auth"
+    assert written_finding["github_advisory"]["summary"] == "Missing auth"
     assert json.loads((result.out_dir / "TRIAGE.json").read_text())["summary"]["confirmed"] == 1
     summary = json.loads((result.out_dir / "run-summary.json").read_text())
     assert summary["advisories"]["enabled"] is True
@@ -197,7 +254,7 @@ def test_run_repo_static_recovers_json_without_xml_tags(tmp_path, monkeypatch):
         if prefix == "[repo:scan]":
             return (
                 "## VULNERABILITY REPORT\n\n"
-                '```json\n[{"id":"F001","title":"Missing auth","severity":"high"}]\n```\n',
+                f"```json\n{_findings_json(title='Missing auth')}\n```\n",
                 None,
             )
         if prefix == "[repo:triage]":
@@ -244,8 +301,8 @@ def test_run_repo_static_repairs_prose_only_scan_and_triage(tmp_path, monkeypatc
             assert kwargs["tools"] == []
             return (
                 "<findings_json>"
-                '[{"id":"F001","title":"Missing auth","severity":"high"}]'
-                "</findings_json>"
+                + _findings_json(title="Missing auth")
+                + "</findings_json>"
                 "<findings_markdown>F001 repaired.</findings_markdown>",
                 None,
             )
