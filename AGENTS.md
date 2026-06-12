@@ -61,6 +61,9 @@ uv run pre-commit install
 - Keep target repositories read-only. The target repo is evidence, not a workspace to mutate.
 - Preserve static sandbox-mode semantics: Docker mode mounts the target read-only; local mode trusts
   an outer disposable environment and runs against a copied workspace.
+- For `--computer-use daytona`, assume Superagent already started Daytona Computer Use in the
+  outer sandbox. PITHOS should create/use local `cu-*` command shims only; do not start Xvfb,
+  XFCE, x11vnc, noVNC, or a nested Daytona sandbox.
 - Preserve the distinction between required auth and optional integrations: GitHub tokens and Firecrawl are optional.
 - When changing CLI behavior, update or add focused tests in `tests/test_cli.py`.
 - When changing artifact structure, update tests around runner/verifier behavior and keep filenames stable unless the change is intentional.
@@ -93,6 +96,7 @@ The default provider is `azure-openai-responses`. You can also set provider/mode
 export PITHOS_PROVIDER=openai
 export PITHOS_MODEL=gpt-5.1
 export PITHOS_SANDBOX_MODE=local # optional; docker is the default
+export PITHOS_COMPUTER_USE=daytona # optional; requires Superagent-started Daytona Computer Use
 pithos run /path/to/repo
 ```
 
@@ -110,6 +114,10 @@ Useful flags:
 - `--sandbox-mode docker|local` selects static agent isolation. Use `local` only in a disposable
   outer sandbox such as Daytona, ephemeral CI, or a throwaway VM.
 - `--execute-app` enables opt-in live verification in a disposable runtime workspace.
+- `--computer-use daytona` exposes Daytona Toolbox-backed `cu-info`, `cu-screenshot`,
+  `cu-click`, `cu-type`, `cu-key`, `cu-scroll`, and `cu-drag` commands to live Pi agents.
+  Superagent must provide `PITHOS_DAYTONA_TOOLBOX_URL` and `PITHOS_DAYTONA_TOOLBOX_TOKEN`
+  or `DAYTONA_API_KEY`.
 - `--runtime-profile <path>` points at an explicit `.pithos/runtime.yaml` profile.
 - `--finding-id <id>` limits verification to one or more findings.
 - `--results-dir <dir>` changes artifact output location.

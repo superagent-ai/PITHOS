@@ -143,3 +143,32 @@ To test or pin another package source, set:
 ```bash
 export PITHOS_FIRECRAWL_PI_PACKAGE=git:github.com/firecrawl/pi-firecrawl
 ```
+
+## Daytona Computer Use
+
+`--computer-use daytona` is for Superagent runs where the outer Daytona sandbox
+has already started Computer Use with `sandbox.computerUse.start()`. PITHOS does
+not create a nested Daytona sandbox or start Xvfb, XFCE, x11vnc, or noVNC.
+
+Superagent must pass the Daytona Toolbox connection details into PITHOS:
+
+```bash
+export PITHOS_DAYTONA_TOOLBOX_URL=https://proxy.app.daytona.io/toolbox/<sandbox-id>
+export PITHOS_DAYTONA_TOOLBOX_TOKEN=... # DAYTONA_API_KEY is also accepted
+```
+
+Then run live verification in the outer disposable sandbox:
+
+```bash
+pithos run /path/to/repo \
+  --execute-app \
+  --sandbox-mode local \
+  --computer-use daytona
+```
+
+PITHOS creates per-run `cu-info`, `cu-screenshot`, `cu-click`, `cu-type`,
+`cu-key`, `cu-scroll`, and `cu-drag` commands and prepends them to the live
+agent's `PATH`. The commands call Daytona's Toolbox Computer Use endpoints with
+the provided bearer token. The live-agent prompt tells Pi to screenshot before
+and after UI actions and to use `cu-info`, `DISPLAY`, and `xdpyinfo` diagnostics
+when desktop actions do not affect the expected screen.

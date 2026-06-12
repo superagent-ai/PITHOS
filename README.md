@@ -28,6 +28,7 @@ export FIRECRAWL_API_KEY=...     # optional web search
 export PITHOS_PROVIDER=openai    # any Pi provider
 export PITHOS_MODEL=gpt-5.1
 export PITHOS_SANDBOX_MODE=docker # docker (default) or local
+export PITHOS_COMPUTER_USE=none   # none (default) or daytona
 ```
 
 ## Run
@@ -90,6 +91,23 @@ pithos run /path/to/repo \
   --execute-app \
   --runtime-profile /path/to/repo/.pithos/runtime.yaml
 ```
+
+When Superagent has already started Daytona Computer Use for the outer sandbox,
+PITHOS can expose local `cu-*` commands to the live Pi verification agent:
+
+```bash
+export PITHOS_DAYTONA_TOOLBOX_URL=https://proxy.app.daytona.io/toolbox/<sandbox-id>
+export PITHOS_DAYTONA_TOOLBOX_TOKEN=... # or set DAYTONA_API_KEY
+pithos run /path/to/repo \
+  --execute-app \
+  --sandbox-mode local \
+  --computer-use daytona
+```
+
+PITHOS does not start Daytona, Xvfb, XFCE, x11vnc, or noVNC. It creates
+per-run `cu-info`, `cu-screenshot`, `cu-click`, `cu-type`, `cu-key`,
+`cu-scroll`, and `cu-drag` shims that call the Daytona Toolbox Computer Use API
+for the already-running desktop.
 
 If setup is incomplete, PITHOS writes `verify/RUNTIME-SETUP.md` with the missing
 env vars, personas, mocks, or profile fields. Live verification does not load

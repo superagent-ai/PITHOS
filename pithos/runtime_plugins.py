@@ -20,6 +20,13 @@ from typing import Protocol
 
 from . import agent_image, docker_ops, sandbox as agent_sandbox
 from .agent import parse_xml_tag, run_agent, run_agent_process
+from .computer_use import (
+    COMPUTER_USE_DAYTONA,
+    COMPUTER_USE_NONE,
+    computer_use_agent_env,
+    install_computer_use_commands,
+    normalize_computer_use_mode,
+)
 from .events import NULL_EVENT_SINK
 from .runtime_artifacts import (
     RUNTIME_BLOCKED,
@@ -934,6 +941,10 @@ class LiveAgentVerifier:
             assert app.repo_copy is not None
             assert app.root is not None
             transcript = finding_dir / "live-agent-transcript.jsonl"
+            computer_use_mode = _profile_computer_use_mode(self.profile)
+            computer_use_bin = install_computer_use_commands(
+                computer_use_mode, app.root / "computer-use-bin"
+            )
             if app.backend == "local":
                 result = asyncio.run(
                     run_agent_process(
@@ -947,12 +958,12 @@ class LiveAgentVerifier:
                         model=model,
                         session_dir=str(app.root / ".pi-sessions"),
                         cwd=str(app.root),
-                        env=_local_pi_env(app, agent_cfg),
+                        env=_local_pi_env(app, agent_cfg, computer_use_bin=computer_use_bin),
                         transcript_path=str(transcript),
                         progress_prefix=f"[verify {finding.id}]",
                         tools=["read", "bash"],
                         system_prompt=_localize_live_agent_paths(
-                            _live_agent_system_prompt(),
+                            _live_agent_system_prompt(computer_use_mode),
                             repo_path=app.repo_copy,
                             artifacts_path=finding_dir,
                         ),
@@ -967,6 +978,14 @@ class LiveAgentVerifier:
                 (str(app.repo_copy), "/work/repo", "rw"),
                 (str(finding_dir), "/work/artifacts", "rw"),
             ]
+            container_env = {**agent_sandbox.container_env({}), **app.verification_env()}
+            if computer_use_bin:
+                mounts.append((str(computer_use_bin), "/work/computer-use-bin", "ro"))
+                container_env.update(computer_use_agent_env(computer_use_mode))
+                container_env["PATH"] = (
+                    "/work/computer-use-bin:/usr/local/sbin:/usr/local/bin:"
+                    "/usr/sbin:/usr/bin:/sbin:/bin"
+                )
             container_name = f"pithos-live-{finding.id.lower()}-{int(time.time())}"
             network = self.profile.environment.get("network")
             if not isinstance(network, str):
@@ -978,7 +997,7 @@ class LiveAgentVerifier:
                 runtime=agent_sandbox.runtime(),
                 network=network,
                 memory="4g",
-                env={**agent_sandbox.container_env({}), **app.verification_env()},
+                env=container_env,
                 mounts=mounts,
             )
             try:
@@ -991,7 +1010,7 @@ class LiveAgentVerifier:
                         transcript_path=str(transcript),
                         progress_prefix=f"[verify:{finding.id}]",
                         tools=["read", "bash"],
-                        system_prompt=_live_agent_system_prompt(),
+                        system_prompt=_live_agent_system_prompt(computer_use_mode),
                         event_sink=getattr(self, "event_sink", NULL_EVENT_SINK),
                     )
                 )
@@ -1222,11 +1241,19 @@ def _route_from_files(files: list[str]) -> str | None:
     return None
 
 
-def _local_pi_env(app: EphemeralAppSandbox, agent_cfg: dict[str, object]) -> dict[str, str]:
+def _local_pi_env(
+    app: EphemeralAppSandbox,
+    agent_cfg: dict[str, object],
+    *,
+    computer_use_bin: Path | None = None,
+) -> dict[str, str]:
     env = app.env()
     env["PI_OFFLINE"] = "1"
     env["PI_SKIP_VERSION_CHECK"] = "1"
     env["PI_TELEMETRY"] = "0"
+    if computer_use_bin:
+        env.update(computer_use_agent_env(COMPUTER_USE_DAYTONA))
+        env["PATH"] = f"{computer_use_bin}:{env.get('PATH', '')}"
     if agent_cfg.get("pi_config_dir"):
         assert app.root is not None
         pi_config_dir = Path(str(agent_cfg["pi_config_dir"]))
@@ -1238,6 +1265,13 @@ def _local_pi_env(app: EphemeralAppSandbox, agent_cfg: dict[str, object]) -> dic
                 shutil.copy2(source, target / name)
         env["HOME"] = str(app.root / "home")
     return env
+
+
+def _profile_computer_use_mode(profile: AppRuntimeProfile) -> str:
+    try:
+        return normalize_computer_use_mode(str(profile.verification.get("computer_use") or "none"))
+    except ValueError:
+        return COMPUTER_USE_NONE
 
 
 def _localize_live_agent_paths(text: str, *, repo_path: Path, artifacts_path: Path) -> str:
@@ -1302,8 +1336,8 @@ def _verdict_from_payload(
         )
 
 
-def _live_agent_system_prompt() -> str:
-    return """\
+def _live_agent_system_prompt(computer_use: str = COMPUTER_USE_NONE) -> str:
+    prompt = """\
 You are running authorized live security verification inside a disposable PITHOS sandbox.
 
 Hard requirements:
@@ -1315,6 +1349,23 @@ Hard requirements:
   reliable evidence.
 - Output exactly one <runtime_verdict_json>...</runtime_verdict_json> object.
 """
+    if normalize_computer_use_mode(computer_use) != COMPUTER_USE_DAYTONA:
+        return prompt
+    return (
+        prompt
+        + """
+Daytona Computer Use:
+- The outer Superagent Daytona sandbox has already started Daytona Computer Use.
+- Do not start Xvfb, XFCE, x11vnc, noVNC, or a nested Daytona sandbox yourself.
+- Use bash-accessible local commands to control the existing desktop:
+  `cu-info`, `cu-screenshot`, `cu-click`, `cu-type`, `cu-key`, `cu-scroll`, and `cu-drag`.
+- Take a screenshot before and after desktop actions, and use the image evidence to decide
+  whether the action affected the expected screen.
+- Treat coordinates as screenshot/API-space coordinates when display scaling is reported.
+- If UI actions do not affect the expected screen, check `DISPLAY`, run `cu-info`, and use
+  diagnostics such as `xdpyinfo` before trying more actions.
+"""
+    )
 
 
 def _live_agent_prompt(profile: AppRuntimeProfile, finding: RuntimeFinding) -> str:

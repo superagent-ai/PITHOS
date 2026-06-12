@@ -4,10 +4,12 @@
 
 from io import StringIO
 import json
+from pathlib import Path
 import sys
 from types import SimpleNamespace
 
 from pithos import runtime_plugins
+from pithos.computer_use import DAYTONA_TOOLBOX_TOKEN_ENV, DAYTONA_TOOLBOX_URL_ENV
 from pithos.events import EventSink
 from pithos.env_discovery import env_hint_report_from_agent_audit
 from pithos.runtime_artifacts import RuntimeFinding
@@ -257,6 +259,32 @@ def test_runtime_preflight_writes_setup_without_triage(tmp_path):
     assert (out_dir / "environment-summary.json").exists()
     assert (out_dir / "RUNTIME-SETUP.md").exists()
     assert not (out_dir.parent / "TRIAGE.json").exists()
+
+
+def test_runtime_preflight_records_daytona_computer_use(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    out_dir = tmp_path / "results" / "app" / "run" / "verify"
+    monkeypatch.setenv(DAYTONA_TOOLBOX_URL_ENV, "https://proxy.app.daytona.io/toolbox/sandbox-1")
+    monkeypatch.setenv(DAYTONA_TOOLBOX_TOKEN_ENV, "token")
+
+    result = run_runtime_preflight(
+        repo_path=repo,
+        results_dir=out_dir,
+        execute_app=True,
+        allow_inferred_runtime=True,
+        provider="test-provider",
+        model="test-model",
+        sandbox_mode="docker",
+        computer_use="daytona",
+    )
+
+    assert result.preflight["computer_use"] == "daytona"
+    assert result.preflight["computer_use_daytona"]["toolbox_url_configured"] is True
+    assert result.preflight["computer_use_daytona"]["toolbox_token_configured"] is True
+    assert "cu-screenshot" in result.preflight["computer_use_daytona"]["commands"]
+    assert result.profile.verification["computer_use"] == "daytona"
+    assert any("Daytona computer use controls the outer" in w for w in result.preflight["warnings"])
 
 
 def test_runtime_preflight_reports_discovered_env_sources(tmp_path, monkeypatch):
@@ -632,6 +660,87 @@ environment:
     assert result.verdicts[0].status == "not_reproduced"
     assert result.verdicts[0].artifacts["transcript"].endswith("live-agent-transcript.jsonl")
     assert summary["environment"]["sandbox_backend"] == "local"
+
+
+def test_daytona_computer_use_reaches_local_live_agent(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    profile = repo / ".pithos" / "runtime.yaml"
+    profile.parent.mkdir()
+    profile.write_text(
+        """
+verification:
+  execute_app: true
+environment:
+  sandbox: local
+""",
+        encoding="utf-8",
+    )
+    results = tmp_path / "results" / "app" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    (results / "VULN-FINDINGS.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "F001",
+                    "title": "Generic live authorization bypass",
+                    "category": "authorization bypass",
+                    "files": ["src/server.ts"],
+                }
+            ]
+        )
+    )
+    (results / "TRIAGE.json").write_text(
+        json.dumps({"findings": [{"id": "F001", "title": "Generic live authorization bypass"}]})
+    )
+    monkeypatch.setenv(DAYTONA_TOOLBOX_URL_ENV, "https://proxy.app.daytona.io/toolbox/sandbox-1")
+    monkeypatch.setenv(DAYTONA_TOOLBOX_TOKEN_ENV, "token")
+
+    async def fake_run_agent_process(prompt, **kwargs):
+        assert kwargs["tools"] == ["read", "bash"]
+        assert "Daytona Computer Use" in kwargs["system_prompt"]
+        assert "cu-screenshot" in kwargs["system_prompt"]
+        assert "Do not start Xvfb" in kwargs["system_prompt"]
+        assert kwargs["env"]["PITHOS_COMPUTER_USE"] == "daytona"
+        assert kwargs["env"][DAYTONA_TOOLBOX_URL_ENV].endswith("/sandbox-1")
+        assert kwargs["env"][DAYTONA_TOOLBOX_TOKEN_ENV] == "token"
+        command_dir = kwargs["env"]["PATH"].split(":", 1)[0]
+        assert (Path(command_dir) / "cu-click").exists()
+        assert (Path(command_dir) / "cu-daytona").exists()
+        payload = json.dumps(
+            {
+                "status": "not_reproduced",
+                "confidence": "high",
+                "evidence": ["ran Daytona computer-use verification"],
+            }
+        )
+        return SimpleNamespace(
+            error=None,
+            last_assistant_message=payload,
+            find_tagged_message=lambda _tag: payload,
+        )
+
+    monkeypatch.setattr(runtime_plugins, "run_agent_process", fake_run_agent_process)
+    monkeypatch.setattr(
+        runtime_plugins.docker_ops,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker was called")),
+    )
+
+    result = run_verify_repo(
+        triage_path=results,
+        execute_app=True,
+        provider="anthropic",
+        model="claude-sonnet-4-5",
+        sandbox_mode="local",
+        computer_use="daytona",
+    )
+    summary = json.loads((results / "runtime" / "runtime-summary.json").read_text())
+
+    assert result.status == "completed"
+    assert result.verdicts[0].status == "not_reproduced"
+    assert summary["environment"]["computer_use"] == "daytona"
 
 
 def test_verify_repo_confirms_polar_style_source_oracles(tmp_path):

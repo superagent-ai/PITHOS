@@ -13,6 +13,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .computer_use import (
+    COMPUTER_USE_DAYTONA,
+    COMPUTER_USE_NONE,
+    DAYTONA_COMMANDS,
+    DAYTONA_TOOLBOX_TOKEN_ENV,
+    DAYTONA_TOOLBOX_URL_ENV,
+    daytona_toolbox_token_configured,
+    daytona_toolbox_url_configured,
+    normalize_computer_use_mode,
+)
 from .events import NULL_EVENT_SINK, EventSinkLike, artifact_data
 from .env_discovery import EnvHintReport, collect_env_hints
 from .repo_runner import _safe_repo_name
@@ -67,6 +77,7 @@ def run_runtime_preflight(
     agent_env: dict[str, str] | None = None,
     pi_config_dir: Path | None = None,
     sandbox_mode: str | None = None,
+    computer_use: str = COMPUTER_USE_NONE,
     env_audit_report: EnvHintReport | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> RuntimePreflightResult:
@@ -82,6 +93,7 @@ def run_runtime_preflight(
         agent_env=agent_env,
         pi_config_dir=pi_config_dir,
         sandbox_mode=sandbox_mode,
+        computer_use=computer_use,
         env_audit_report=env_audit_report,
         event_sink=event_sink,
         emit_events=True,
@@ -102,6 +114,7 @@ def run_verify_repo(
     agent_env: dict[str, str] | None = None,
     pi_config_dir: Path | None = None,
     sandbox_mode: str | None = None,
+    computer_use: str = COMPUTER_USE_NONE,
     preflight_result: RuntimePreflightResult | None = None,
     env_audit_report: EnvHintReport | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
@@ -136,6 +149,7 @@ def run_verify_repo(
             agent_env=agent_env,
             pi_config_dir=pi_config_dir,
             sandbox_mode=sandbox_mode,
+            computer_use=computer_use,
             env_audit_report=env_audit_report,
             event_sink=event_sink,
             emit_events=False,
@@ -243,6 +257,7 @@ def _run_runtime_preflight(
     agent_env: dict[str, str] | None,
     pi_config_dir: Path | None,
     sandbox_mode: str | None,
+    computer_use: str,
     env_audit_report: EnvHintReport | None,
     event_sink: EventSinkLike,
     emit_events: bool,
@@ -269,6 +284,7 @@ def _run_runtime_preflight(
         provider=provider,
         model=model,
         sandbox_mode=sandbox_mode,
+        computer_use=computer_use,
         env_audit_report=env_audit_report,
     )
     profile = _profile_with_runtime_context(
@@ -344,6 +360,7 @@ def _profile_with_runtime_context(
             **profile.verification,
             "execute_app": execute_app,
             "allow_inferred_runtime": allow_inferred_runtime,
+            "computer_use": preflight.get("computer_use", COMPUTER_USE_NONE),
             "preflight": preflight,
             "agent": {**dict(profile.verification.get("agent") or {}), **agent_config},
         },
@@ -498,6 +515,7 @@ def _environment_preflight(
     provider: str | None,
     model: str | None,
     sandbox_mode: str | None,
+    computer_use: str,
     env_audit_report: EnvHintReport | None,
 ) -> dict[str, Any]:
     deterministic_report = collect_env_hints(profile.repo_path)
@@ -511,6 +529,13 @@ def _environment_preflight(
     issues: list[str] = []
     warnings: list[str] = []
     raw_backend = runtime_sandbox_backend_value(profile, default=sandbox_mode)
+    try:
+        computer_use_mode = normalize_computer_use_mode(computer_use)
+    except ValueError:
+        computer_use_mode = str(computer_use or COMPUTER_USE_NONE)
+        if execute_app:
+            allowed = ", ".join((COMPUTER_USE_NONE, COMPUTER_USE_DAYTONA))
+            issues.append(f"unsupported computer-use mode: {computer_use}; choose {allowed}")
     try:
         backend = normalize_runtime_sandbox_backend(raw_backend)
     except RuntimeError:
@@ -530,6 +555,20 @@ def _environment_preflight(
                 "environment and is not isolated"
             )
         )
+    if execute_app and computer_use_mode == COMPUTER_USE_DAYTONA:
+        if backend != "local":
+            warnings.append(
+                "Daytona computer use controls the outer Superagent desktop; use "
+                "--sandbox-mode local so live agents can run the generated cu-* commands "
+                "in that environment"
+            )
+        if not daytona_toolbox_url_configured():
+            issues.append(f"{DAYTONA_TOOLBOX_URL_ENV} is required for Daytona computer use")
+        if not daytona_toolbox_token_configured():
+            issues.append(
+                f"{DAYTONA_TOOLBOX_TOKEN_ENV} or DAYTONA_API_KEY is required for Daytona "
+                "computer use"
+            )
     if execute_app and profile.inferred and not allow_inferred_runtime:
         issues.append(
             "live verification requires an explicit .pithos/runtime.yaml profile "
@@ -576,6 +615,12 @@ def _environment_preflight(
         "start": profile.start_command,
         "healthcheck": profile.healthcheck_url,
         "sandbox_backend": backend,
+        "computer_use": computer_use_mode,
+        "computer_use_daytona": {
+            "toolbox_url_configured": daytona_toolbox_url_configured(),
+            "toolbox_token_configured": daytona_toolbox_token_configured(),
+            "commands": list(DAYTONA_COMMANDS) if computer_use_mode == COMPUTER_USE_DAYTONA else [],
+        },
         "terminals": profile.terminals,
         "services": sorted(profile.services.keys()),
         "mocks": sorted(profile.mocks.keys()),
