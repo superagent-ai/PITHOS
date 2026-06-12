@@ -64,6 +64,9 @@ uv run pre-commit install
 - For `--computer-use daytona`, assume Superagent already started Daytona Computer Use in the
   outer sandbox. PITHOS should create/use local `cu-*` command shims only; do not start Xvfb,
   XFCE, x11vnc, noVNC, or a nested Daytona sandbox.
+- Treat `--computer-use daytona` as an enforced runtime-verification contract, not just an
+  optional prompt hint. See "Daytona Computer Use Enforcement" below before changing runtime
+  verifier routing, preflight, prompts, or verdict handling.
 - Preserve the distinction between required auth and optional integrations: GitHub tokens and Firecrawl are optional.
 - When changing CLI behavior, update or add focused tests in `tests/test_cli.py`.
 - When changing artifact structure, update tests around runner/verifier behavior and keep filenames stable unless the change is intentional.
@@ -122,6 +125,39 @@ Useful flags:
 - `--finding-id <id>` limits verification to one or more findings.
 - `--results-dir <dir>` changes artifact output location.
 - `--votes` and `--max-findings` tune scan breadth.
+
+## Daytona Computer Use Enforcement
+
+Use `--computer-use daytona` only for live runtime verification inside a Superagent-provided Daytona
+outer sandbox where `sandbox.computerUse.start()` has already started the local Computer Use daemon.
+PITHOS must call that daemon through local `cu-*` shims backed by `http://127.0.0.1:2280`; do not
+require `PITHOS_DAYTONA_TOOLBOX_URL`, do not require a client-provided Toolbox URL, and do not start
+Xvfb, XFCE, x11vnc, noVNC, or a nested Daytona sandbox.
+
+When Daytona computer use is requested, enforce all of the following behavior:
+
+- Require live verification: `--execute-app` must be active for `--computer-use daytona` to matter.
+- Require local runtime execution: `--sandbox-mode local` or `environment.sandbox: local` must be used
+  so `127.0.0.1:2280` resolves to the outer Superagent sandbox daemon. Treat Docker runtime execution
+  as a preflight issue for Daytona computer use, not as a soft warning.
+- Install `cu-info`, `cu-screenshot`, `cu-click`, `cu-type`, `cu-key`, `cu-scroll`, and `cu-drag`
+  before starting the live verification agent, and prepend the shim directory to the agent `PATH`.
+- Run or require a smoke check (`cu-info` or direct `GET /computeruse/display/info`) before relying on
+  Daytona Computer Use. If the daemon is unreachable, mark runtime verification blocked with a clear
+  setup error instead of silently falling back to non-UI verification.
+- Route findings that need browser, desktop, terminal UI, OAuth/device flow, or visual interaction
+  through the live-agent path when Daytona computer use is requested. Deterministic source-oracle
+  plugins may still run for purely static/source-verifiable findings, but they must not be presented as
+  evidence that Daytona computer use was exercised.
+- The live-agent prompt must require `cu-info` and `cu-screenshot` before UI actions, and another
+  screenshot after UI actions. The verdict must cite the relevant computer-use evidence.
+- If a Daytona-enabled live-agent verdict does not include transcript or artifact evidence of at least
+  one `cu-*` command, treat that verdict as blocked or inconclusive rather than confirmed or
+  not-reproduced.
+
+When changing this flow, add or update focused tests in `tests/test_runtime_verifier.py` that prove
+Daytona mode reaches the live agent, exposes the shims, rejects non-local runtime execution, and fails
+closed when no computer-use evidence is produced.
 
 Generate a runtime profile template for a target repo:
 
