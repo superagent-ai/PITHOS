@@ -96,8 +96,6 @@ When Superagent has already started Daytona Computer Use for the outer sandbox,
 PITHOS can expose local `cu-*` commands to the live Pi verification agent:
 
 ```bash
-export PITHOS_DAYTONA_TOOLBOX_URL=https://proxy.app.daytona.io/toolbox/<sandbox-id>
-export PITHOS_DAYTONA_TOOLBOX_TOKEN=... # or set DAYTONA_API_KEY
 pithos run /path/to/repo \
   --execute-app \
   --sandbox-mode local \
@@ -106,8 +104,8 @@ pithos run /path/to/repo \
 
 PITHOS does not start Daytona, Xvfb, XFCE, x11vnc, or noVNC. It creates
 per-run `cu-info`, `cu-screenshot`, `cu-click`, `cu-type`, `cu-key`,
-`cu-scroll`, and `cu-drag` shims that call the Daytona Toolbox Computer Use API
-for the already-running desktop.
+`cu-scroll`, and `cu-drag` shims that call the already-running sandbox Computer
+Use API on `127.0.0.1:2280`.
 
 If setup is incomplete, PITHOS writes `verify/RUNTIME-SETUP.md` with the missing
 env vars, personas, mocks, or profile fields. Live verification does not load

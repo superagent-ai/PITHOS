@@ -9,7 +9,7 @@ import sys
 from types import SimpleNamespace
 
 from pithos import runtime_plugins
-from pithos.computer_use import DAYTONA_TOOLBOX_TOKEN_ENV, DAYTONA_TOOLBOX_URL_ENV
+from pithos.computer_use import DAYTONA_LOCAL_API_URL, DAYTONA_TOOLBOX_TOKEN_ENV
 from pithos.events import EventSink
 from pithos.env_discovery import env_hint_report_from_agent_audit
 from pithos.runtime_artifacts import RuntimeFinding
@@ -261,12 +261,10 @@ def test_runtime_preflight_writes_setup_without_triage(tmp_path):
     assert not (out_dir.parent / "TRIAGE.json").exists()
 
 
-def test_runtime_preflight_records_daytona_computer_use(tmp_path, monkeypatch):
+def test_runtime_preflight_records_daytona_computer_use(tmp_path):
     repo = tmp_path / "app"
     repo.mkdir()
     out_dir = tmp_path / "results" / "app" / "run" / "verify"
-    monkeypatch.setenv(DAYTONA_TOOLBOX_URL_ENV, "https://proxy.app.daytona.io/toolbox/sandbox-1")
-    monkeypatch.setenv(DAYTONA_TOOLBOX_TOKEN_ENV, "token")
 
     result = run_runtime_preflight(
         repo_path=repo,
@@ -280,8 +278,7 @@ def test_runtime_preflight_records_daytona_computer_use(tmp_path, monkeypatch):
     )
 
     assert result.preflight["computer_use"] == "daytona"
-    assert result.preflight["computer_use_daytona"]["toolbox_url_configured"] is True
-    assert result.preflight["computer_use_daytona"]["toolbox_token_configured"] is True
+    assert result.preflight["computer_use_daytona"]["local_api_url"] == DAYTONA_LOCAL_API_URL
     assert "cu-screenshot" in result.preflight["computer_use_daytona"]["commands"]
     assert result.profile.verification["computer_use"] == "daytona"
     assert any("Daytona computer use controls the outer" in w for w in result.preflight["warnings"])
@@ -694,8 +691,9 @@ environment:
     (results / "TRIAGE.json").write_text(
         json.dumps({"findings": [{"id": "F001", "title": "Generic live authorization bypass"}]})
     )
-    monkeypatch.setenv(DAYTONA_TOOLBOX_URL_ENV, "https://proxy.app.daytona.io/toolbox/sandbox-1")
-    monkeypatch.setenv(DAYTONA_TOOLBOX_TOKEN_ENV, "token")
+    monkeypatch.delenv(DAYTONA_TOOLBOX_TOKEN_ENV, raising=False)
+    monkeypatch.delenv("DAYTONA_API_KEY", raising=False)
+    monkeypatch.delenv("DAYTONA_JWT_TOKEN", raising=False)
 
     async def fake_run_agent_process(prompt, **kwargs):
         assert kwargs["tools"] == ["read", "bash"]
@@ -703,8 +701,7 @@ environment:
         assert "cu-screenshot" in kwargs["system_prompt"]
         assert "Do not start Xvfb" in kwargs["system_prompt"]
         assert kwargs["env"]["PITHOS_COMPUTER_USE"] == "daytona"
-        assert kwargs["env"][DAYTONA_TOOLBOX_URL_ENV].endswith("/sandbox-1")
-        assert kwargs["env"][DAYTONA_TOOLBOX_TOKEN_ENV] == "token"
+        assert DAYTONA_TOOLBOX_TOKEN_ENV not in kwargs["env"]
         command_dir = kwargs["env"]["PATH"].split(":", 1)[0]
         assert (Path(command_dir) / "cu-click").exists()
         assert (Path(command_dir) / "cu-daytona").exists()

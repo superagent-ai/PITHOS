@@ -116,8 +116,8 @@ Useful flags:
 - `--execute-app` enables opt-in live verification in a disposable runtime workspace.
 - `--computer-use daytona` exposes Daytona Toolbox-backed `cu-info`, `cu-screenshot`,
   `cu-click`, `cu-type`, `cu-key`, `cu-scroll`, and `cu-drag` commands to live Pi agents.
-  Superagent must provide `PITHOS_DAYTONA_TOOLBOX_URL` and `PITHOS_DAYTONA_TOOLBOX_TOKEN`
-  or `DAYTONA_API_KEY`.
+  PITHOS calls the already-running sandbox Computer Use API on `127.0.0.1:2280`;
+  do not require a client-provided Daytona Toolbox URL.
 - `--runtime-profile <path>` points at an explicit `.pithos/runtime.yaml` profile.
 - `--finding-id <id>` limits verification to one or more findings.
 - `--results-dir <dir>` changes artifact output location.

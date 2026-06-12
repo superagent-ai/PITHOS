@@ -17,10 +17,7 @@ from .computer_use import (
     COMPUTER_USE_DAYTONA,
     COMPUTER_USE_NONE,
     DAYTONA_COMMANDS,
-    DAYTONA_TOOLBOX_TOKEN_ENV,
-    DAYTONA_TOOLBOX_URL_ENV,
-    daytona_toolbox_token_configured,
-    daytona_toolbox_url_configured,
+    DAYTONA_LOCAL_API_URL,
     normalize_computer_use_mode,
 )
 from .events import NULL_EVENT_SINK, EventSinkLike, artifact_data
@@ -562,13 +559,6 @@ def _environment_preflight(
                 "--sandbox-mode local so live agents can run the generated cu-* commands "
                 "in that environment"
             )
-        if not daytona_toolbox_url_configured():
-            issues.append(f"{DAYTONA_TOOLBOX_URL_ENV} is required for Daytona computer use")
-        if not daytona_toolbox_token_configured():
-            issues.append(
-                f"{DAYTONA_TOOLBOX_TOKEN_ENV} or DAYTONA_API_KEY is required for Daytona "
-                "computer use"
-            )
     if execute_app and profile.inferred and not allow_inferred_runtime:
         issues.append(
             "live verification requires an explicit .pithos/runtime.yaml profile "
@@ -617,8 +607,7 @@ def _environment_preflight(
         "sandbox_backend": backend,
         "computer_use": computer_use_mode,
         "computer_use_daytona": {
-            "toolbox_url_configured": daytona_toolbox_url_configured(),
-            "toolbox_token_configured": daytona_toolbox_token_configured(),
+            "local_api_url": DAYTONA_LOCAL_API_URL,
             "commands": list(DAYTONA_COMMANDS) if computer_use_mode == COMPUTER_USE_DAYTONA else [],
         },
         "terminals": profile.terminals,

@@ -13,9 +13,9 @@ COMPUTER_USE_NONE = "none"
 COMPUTER_USE_DAYTONA = "daytona"
 COMPUTER_USE_MODES = (COMPUTER_USE_NONE, COMPUTER_USE_DAYTONA)
 
-DAYTONA_TOOLBOX_URL_ENV = "PITHOS_DAYTONA_TOOLBOX_URL"
 DAYTONA_TOOLBOX_TOKEN_ENV = "PITHOS_DAYTONA_TOOLBOX_TOKEN"
 _DAYTONA_TOKEN_FALLBACKS = ("DAYTONA_API_KEY", "DAYTONA_JWT_TOKEN")
+DAYTONA_LOCAL_API_URL = "http://127.0.0.1:2280"
 
 DAYTONA_COMMANDS = (
     "cu-info",
@@ -50,24 +50,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-URL_ENV = "PITHOS_DAYTONA_TOOLBOX_URL"
 TOKEN_ENV = "PITHOS_DAYTONA_TOOLBOX_TOKEN"
+BASE_URL = "http://127.0.0.1:2280"
 
 
 def _base_url() -> str:
-    url = os.environ.get(URL_ENV, "").strip().rstrip("/")
-    if not url:
-        raise RuntimeError(f"{URL_ENV} is required")
-    if url.endswith("/computeruse"):
-        url = url.removesuffix("/computeruse")
-    return url
+    return BASE_URL
 
 
-def _token() -> str:
+def _token() -> str | None:
     token = os.environ.get(TOKEN_ENV, "").strip()
-    if not token:
-        raise RuntimeError(f"{TOKEN_ENV} is required")
-    return token
+    return token or None
 
 
 def _request(method: str, path: str, payload: dict | None = None, query: dict | None = None):
@@ -77,10 +70,9 @@ def _request(method: str, path: str, payload: dict | None = None, query: dict | 
         if clean:
             url = f"{url}?{urllib.parse.urlencode(clean)}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {_token()}",
-    }
+    headers = {"Accept": "application/json"}
+    if token := _token():
+        headers["Authorization"] = f"Bearer {token}"
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -258,10 +250,6 @@ def normalize_computer_use_mode(value: str | None) -> str:
     return mode
 
 
-def daytona_toolbox_url_configured() -> bool:
-    return bool(os.environ.get(DAYTONA_TOOLBOX_URL_ENV))
-
-
 def daytona_toolbox_token() -> str | None:
     for name in (DAYTONA_TOOLBOX_TOKEN_ENV, *_DAYTONA_TOKEN_FALLBACKS):
         if value := os.environ.get(name):
@@ -269,16 +257,10 @@ def daytona_toolbox_token() -> str | None:
     return None
 
 
-def daytona_toolbox_token_configured() -> bool:
-    return bool(daytona_toolbox_token())
-
-
 def computer_use_agent_env(mode: str) -> dict[str, str]:
     if normalize_computer_use_mode(mode) != COMPUTER_USE_DAYTONA:
         return {}
     env = {COMPUTER_USE_ENV: COMPUTER_USE_DAYTONA}
-    if url := os.environ.get(DAYTONA_TOOLBOX_URL_ENV):
-        env[DAYTONA_TOOLBOX_URL_ENV] = url
     if token := daytona_toolbox_token():
         env[DAYTONA_TOOLBOX_TOKEN_ENV] = token
     return env
