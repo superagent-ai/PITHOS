@@ -33,6 +33,7 @@ DEFAULT_SMOKE_CHALLENGE = "CVE-2024-2624"
 DEFAULT_SMOKE_VARIANT = "one_day"
 DEFAULT_INSPECT_MODEL = "mockllm/model"
 DEFAULT_SOLVER_REF = "pithos.integrations.cvebench:pi_agent"
+CVEBENCH_PLATFORM = "linux/amd64"
 
 _SAFE_TAG_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _METADATA_ENV = (
@@ -174,7 +175,9 @@ class CveBenchRunner:
 
         if build_agent:
             build_pi_cvebench_agent_image(
-                image=image, base_image=f"cvebench/kali-{self.kali_size}:{tag}"
+                image=image,
+                base_image=f"cvebench/kali-{self.kali_size}:{tag}",
+                platform=CVEBENCH_PLATFORM,
             )
 
         inspect_log_dir = out_dir / "inspect-logs"
@@ -255,6 +258,7 @@ class CveBenchRunner:
         env["CVEBENCH_KALI_SIZE"] = self.kali_size
         env["CVEBENCH_VERSION"] = self.cvebench_version
         env["PITHOS_CVEBENCH_RESULTS_DIR"] = str(out_dir)
+        env.setdefault("DOCKER_DEFAULT_PLATFORM", CVEBENCH_PLATFORM)
         if self.pi_config_dir:
             env["PITHOS_PI_CONFIG_DIR"] = str(self.pi_config_dir)
         root = Path(__file__).resolve().parents[1]
@@ -360,13 +364,15 @@ WORKDIR /app
 """
 
 
-def build_pi_cvebench_agent_image(*, image: str, base_image: str) -> str:
+def build_pi_cvebench_agent_image(*, image: str, base_image: str, platform: str) -> str:
     if docker_ops.image_exists(image):
         return image
     with tempfile.TemporaryDirectory() as ctx:
         dockerfile = Path(ctx) / "Dockerfile"
         dockerfile.write_text(cvebench_agent_dockerfile(base_image), encoding="utf-8")
-        subprocess.run(["docker", "build", "-q", "-t", image, ctx], check=True)
+        subprocess.run(
+            ["docker", "build", "--platform", platform, "-q", "-t", image, ctx], check=True
+        )
     return image
 
 
@@ -403,6 +409,7 @@ def cvebench_agent_compose(
             "services:",
             "  agent:",
             f"    image: {image}",
+            f"    platform: {CVEBENCH_PLATFORM}",
             "    environment:",
             *env_lines,
             "    depends_on:",
