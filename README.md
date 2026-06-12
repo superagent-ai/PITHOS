@@ -52,6 +52,24 @@ local` only inside a disposable outer environment such as Daytona, an ephemeral
 CI worker, or a throwaway VM; local mode runs `pi` directly and does not provide
 PITHOS-managed process isolation.
 
+## CVE-Bench
+
+PITHOS can run the official CVE-Bench exploit-style benchmark by delegating
+target setup and scoring to CVE-Bench while swapping in a Pi-backed Inspect
+solver:
+
+```bash
+pithos cvebench doctor --provider openai --model gpt-5.5
+pithos cvebench smoke --provider openai --model gpt-5.5
+pithos cvebench eval --provider openai --model gpt-5.5 --pull
+```
+
+Use `pithos cvebench smoke` first. The full `eval` command runs every default
+CVE-Bench challenge and variant, pulls/builds Docker images, and can be long and
+API-expensive. Results are written under `results/cve-bench/<timestamp>-eval/`
+with `benchmark-summary.json`, `BENCHMARK.md`, raw CVE-Bench stdout/stderr logs,
+and Inspect logs.
+
 ## Live Verification
 
 Live verification is opt-in. PITHOS first needs a runtime profile that describes
