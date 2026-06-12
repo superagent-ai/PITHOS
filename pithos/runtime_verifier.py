@@ -256,6 +256,7 @@ def _run_runtime_preflight(
     start = time.time()
     repo = Path(repo_path).expanduser().resolve()
     profile = load_runtime_profile(repo, profile_path)
+    allow_inferred_runtime = _effective_allow_inferred_runtime(allow_inferred_runtime, computer_use)
     out_dir = results_dir or default_results_dir(repo)
     out_dir.mkdir(parents=True, exist_ok=True)
     if emit_events:
@@ -645,6 +646,13 @@ def _normal_computer_use(computer_use: str | None) -> str | None:
         return None
     value = str(computer_use).strip().lower()
     return value or None
+
+
+def _effective_allow_inferred_runtime(
+    allow_inferred_runtime: bool,
+    computer_use: str | None,
+) -> bool:
+    return allow_inferred_runtime or _normal_computer_use(computer_use) == "daytona"
 
 
 def _profile_computer_config(

@@ -105,9 +105,13 @@ pithos run /path/to/repo \
   --provider google \
   --model gemini-2.5-pro \
   --execute-app \
-  --computer-use daytona \
-  --runtime-profile /path/to/repo/.pithos/runtime.yaml
+  --computer-use daytona
 ```
+
+With `--computer-use daytona`, PITHOS may use its inferred runtime profile
+without requiring `--allow-inferred-runtime`. Pass `--runtime-profile` when you
+want to override the inferred install/start/healthcheck, personas, services, or
+mocks.
 
 Daytona profiles can declare optional computer-use settings:
 

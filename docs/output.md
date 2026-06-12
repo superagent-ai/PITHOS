@@ -88,7 +88,9 @@ current environment, so use it only inside a disposable outer sandbox.
 Daytona sandbox for live verification when `--execute-app` is set. Profiles may
 also set `environment.sandbox: daytona` for checked-in runtime configuration.
 Passing `--computer-use daytona` overrides the profile sandbox backend for that
-run.
+run. It also permits the inferred runtime profile path without requiring
+`--allow-inferred-runtime`; pass `--runtime-profile` when the inferred setup is
+not specific enough.
 
 Daytona requires `DAYTONA_API_KEY` and can enable computer-use recording:
 

@@ -374,6 +374,30 @@ environment:
     assert result.profile.environment["sandbox"] == "daytona"
 
 
+def test_runtime_preflight_computer_use_daytona_allows_inferred_profile(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "package.json").write_text('{"scripts":{"dev":"next dev"}}\n')
+    monkeypatch.setenv("DAYTONA_API_KEY", "test-daytona-key")
+    monkeypatch.setattr(runtime_verifier.importlib.util, "find_spec", lambda name: object())
+
+    result = run_runtime_preflight(
+        repo_path=repo,
+        results_dir=tmp_path / "out",
+        execute_app=True,
+        provider="test-provider",
+        model="test-model",
+        computer_use="daytona",
+    )
+
+    assert result.profile.inferred is True
+    assert result.preflight["sandbox_backend"] == "daytona"
+    assert result.profile.verification["allow_inferred_runtime"] is True
+    assert not any(
+        "requires an explicit .pithos/runtime.yaml" in issue for issue in result.preflight["issues"]
+    )
+
+
 def test_runtime_preflight_uses_agent_env_audit_for_inferred_profiles(tmp_path, monkeypatch):
     repo = tmp_path / "app"
     repo.mkdir()
