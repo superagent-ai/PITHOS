@@ -9,7 +9,7 @@ import sys
 from types import SimpleNamespace
 
 from pithos import runtime_plugins
-from pithos.computer_use import DAYTONA_LOCAL_API_URL, DAYTONA_TOOLBOX_TOKEN_ENV
+from pithos.computer_use import DAYTONA_LOCAL_API_URL
 from pithos.events import EventSink
 from pithos.env_discovery import env_hint_report_from_agent_audit
 from pithos.runtime_artifacts import RuntimeFinding
@@ -281,6 +281,8 @@ def test_runtime_preflight_records_daytona_computer_use(tmp_path):
     assert result.preflight["ready"] is True
     assert result.preflight["computer_use_daytona"]["local_api_url"] == DAYTONA_LOCAL_API_URL
     assert "cu-screenshot" in result.preflight["computer_use_daytona"]["commands"]
+    assert "cu-right-click" in result.preflight["computer_use_daytona"]["commands"]
+    assert "cu-api" in result.preflight["computer_use_daytona"]["commands"]
     assert result.profile.verification["computer_use"] == "daytona"
 
 
@@ -711,23 +713,38 @@ environment:
     (results / "TRIAGE.json").write_text(
         json.dumps({"findings": [{"id": "F001", "title": "Generic live authorization bypass"}]})
     )
-    monkeypatch.delenv(DAYTONA_TOOLBOX_TOKEN_ENV, raising=False)
-    monkeypatch.delenv("DAYTONA_API_KEY", raising=False)
-    monkeypatch.delenv("DAYTONA_JWT_TOKEN", raising=False)
+    monkeypatch.setenv("PITHOS_DAYTONA_TOOLBOX_TOKEN", "toolbox-token")
+    monkeypatch.setenv("DAYTONA_API_KEY", "daytona-api-key")
+    monkeypatch.setenv("DAYTONA_JWT_TOKEN", "daytona-jwt-token")
+    monkeypatch.setenv("SUPERAGENT_API_KEY", "superagent-api-key")
 
     async def fake_run_agent_process(prompt, **kwargs):
-        assert kwargs["tools"] == ["bash"]
+        assert kwargs["tools"] == ["read", "bash"]
         assert "Daytona Computer Use" in kwargs["system_prompt"]
-        assert (
-            "Verification must happen only through these `cu-*` computer-use commands"
-            in kwargs["system_prompt"]
-        )
+        assert "also exercise the live desktop through `cu-*` commands" in kwargs["system_prompt"]
+        assert "cu-right-click" in kwargs["system_prompt"]
+        assert "cu-api" in kwargs["system_prompt"]
         assert "cu-screenshot" in kwargs["system_prompt"]
         assert "Do not start Xvfb" in kwargs["system_prompt"]
         assert kwargs["env"]["PITHOS_COMPUTER_USE"] == "daytona"
-        assert DAYTONA_TOOLBOX_TOKEN_ENV not in kwargs["env"]
+        assert "PITHOS_DAYTONA_TOOLBOX_TOKEN" not in kwargs["env"]
+        assert "DAYTONA_API_KEY" not in kwargs["env"]
+        assert "DAYTONA_JWT_TOKEN" not in kwargs["env"]
+        assert "SUPERAGENT_API_KEY" not in kwargs["env"]
         command_dir = kwargs["env"]["PATH"].split(":", 1)[0]
         assert (Path(command_dir) / "cu-click").exists()
+        assert (Path(command_dir) / "cu-right-click").exists()
+        assert (Path(command_dir) / "cu-double-click").exists()
+        assert (Path(command_dir) / "cu-move").exists()
+        assert (Path(command_dir) / "cu-position").exists()
+        assert (Path(command_dir) / "cu-screenshot-region").exists()
+        assert (Path(command_dir) / "cu-screenshot-compressed").exists()
+        assert (Path(command_dir) / "cu-a11y-tree").exists()
+        assert (Path(command_dir) / "cu-recording-start").exists()
+        assert (Path(command_dir) / "cu-hotkey").exists()
+        assert (Path(command_dir) / "cu-display").exists()
+        assert (Path(command_dir) / "cu-windows").exists()
+        assert (Path(command_dir) / "cu-api").exists()
         assert (Path(command_dir) / "cu-daytona").exists()
         payload = json.dumps(
             {
@@ -852,10 +869,10 @@ environment:
     )
 
     assert result.verdicts[0].status == "blocked"
-    assert result.verdicts[0].error == "missing or invalid Daytona computer-use evidence"
+    assert result.verdicts[0].error == "missing Daytona computer-use evidence"
 
 
-def test_daytona_computer_use_blocks_mixed_source_verification(tmp_path, monkeypatch):
+def test_daytona_computer_use_allows_source_work_with_cu_evidence(tmp_path, monkeypatch):
     repo = tmp_path / "app"
     repo.mkdir()
     profile = repo / ".pithos" / "runtime.yaml"
@@ -935,8 +952,8 @@ environment:
         computer_use="daytona",
     )
 
-    assert result.verdicts[0].status == "blocked"
-    assert any("cat src/server.ts" in e for e in result.verdicts[0].evidence)
+    assert result.verdicts[0].status == "not_reproduced"
+    assert result.verdicts[0].confidence == "high"
 
 
 def test_verify_repo_confirms_polar_style_source_oracles(tmp_path):

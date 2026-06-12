@@ -103,9 +103,10 @@ pithos run /path/to/repo \
 ```
 
 PITHOS does not start Daytona, Xvfb, XFCE, x11vnc, or noVNC. It creates
-per-run `cu-info`, `cu-screenshot`, `cu-click`, `cu-type`, `cu-key`,
-`cu-scroll`, and `cu-drag` shims that call the already-running sandbox Computer
-Use API on `127.0.0.1:2280`.
+per-run `cu-*` shims for display/window inspection, screenshots, mouse clicks
+and movement, keyboard input/hotkeys, scrolling, dragging, and raw Computer Use
+API calls. The shims call the already-running sandbox Computer Use API on
+`127.0.0.1:2280`.
 
 If setup is incomplete, PITHOS writes `verify/RUNTIME-SETUP.md` with the missing
 env vars, personas, mocks, or profile fields. Live verification does not load

@@ -117,8 +117,9 @@ Useful flags:
 - `--sandbox-mode docker|local` selects static agent isolation. Use `local` only in a disposable
   outer sandbox such as Daytona, ephemeral CI, or a throwaway VM.
 - `--execute-app` enables opt-in live verification in a disposable runtime workspace.
-- `--computer-use daytona` exposes Daytona Toolbox-backed `cu-info`, `cu-screenshot`,
-  `cu-click`, `cu-type`, `cu-key`, `cu-scroll`, and `cu-drag` commands to live Pi agents.
+- `--computer-use daytona` exposes Daytona Toolbox-backed `cu-*` commands to live Pi agents,
+  including display/window inspection, screenshots, click aliases, mouse movement/button control,
+  keyboard input/hotkeys, scrolling, dragging, and raw API calls.
   PITHOS calls the already-running sandbox Computer Use API on `127.0.0.1:2280`;
   do not require a client-provided Daytona Toolbox URL.
 - `--runtime-profile <path>` points at an explicit `.pithos/runtime.yaml` profile.
@@ -140,8 +141,11 @@ When Daytona computer use is requested, enforce all of the following behavior:
 - Require local runtime execution: `--sandbox-mode local` or `environment.sandbox: local` must be used
   so `127.0.0.1:2280` resolves to the outer Superagent sandbox daemon. Treat Docker runtime execution
   as a preflight issue for Daytona computer use, not as a soft warning.
-- Install `cu-info`, `cu-screenshot`, `cu-click`, `cu-type`, `cu-key`, `cu-scroll`, and `cu-drag`
-  before starting the live verification agent, and prepend the shim directory to the agent `PATH`.
+- Strip Daytona and Superagent sandbox-creation credentials from the live-agent environment
+  (`DAYTONA_*`, `PITHOS_DAYTONA_*`, and `SUPERAGENT*`). The agent should only receive local
+  `127.0.0.1:2280` computer-use access, never credentials that can create more sandboxes.
+- Install the full `cu-*` shim set before starting the live verification agent, and prepend the shim
+  directory to the agent `PATH`.
 - Run or require a smoke check (`cu-info` or direct `GET /computeruse/display/info`) before relying on
   Daytona Computer Use. If the daemon is unreachable, mark runtime verification blocked with a clear
   setup error instead of silently falling back to non-UI verification.
@@ -149,8 +153,9 @@ When Daytona computer use is requested, enforce all of the following behavior:
   through the live-agent path when Daytona computer use is requested. Deterministic source-oracle
   plugins may still run for purely static/source-verifiable findings, but they must not be presented as
   evidence that Daytona computer use was exercised.
-- The live-agent prompt must require `cu-info` and `cu-screenshot` before UI actions, and another
-  screenshot after UI actions. The verdict must cite the relevant computer-use evidence.
+- The live-agent prompt may allow normal `read`/`bash` investigation, but it must require `cu-info`
+  and `cu-screenshot` before UI actions, another screenshot after UI actions, and computer-use
+  evidence before accepting a verdict.
 - If a Daytona-enabled live-agent verdict does not include transcript or artifact evidence of at least
   one `cu-*` command, treat that verdict as blocked or inconclusive rather than confirmed or
   not-reproduced.

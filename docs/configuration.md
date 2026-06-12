@@ -159,9 +159,12 @@ pithos run /path/to/repo \
   --computer-use daytona
 ```
 
-PITHOS creates per-run `cu-info`, `cu-screenshot`, `cu-click`, `cu-type`,
-`cu-key`, `cu-scroll`, and `cu-drag` commands and prepends them to the live
-agent's `PATH`. The commands call the already-running sandbox Computer Use API
-on `127.0.0.1:2280`. The live-agent prompt tells Pi to screenshot before and
-after UI actions and to use `cu-info`, `DISPLAY`, and `xdpyinfo` diagnostics when
-desktop actions do not affect the expected screen.
+PITHOS creates per-run `cu-*` commands and prepends them to the live agent's
+`PATH`. These include display/window inspection, screenshots, click aliases,
+mouse movement/button control, keyboard input/hotkeys, scrolling, dragging, and
+`cu-api` for raw Computer Use API calls. The commands call the already-running
+sandbox Computer Use API on `127.0.0.1:2280`. The live-agent prompt tells Pi to
+use normal investigation tools as needed, but always verify through `cu-*`
+computer-use evidence before accepting a runtime verdict. PITHOS strips
+Daytona/Superagent sandbox-creation credentials from the live-agent environment
+so the agent can control only the existing local computer-use daemon.

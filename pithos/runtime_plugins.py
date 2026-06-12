@@ -938,11 +938,11 @@ class LiveAgentVerifier:
         model = str(agent_cfg.get("model") or "")
         if not provider or not model:
             return self._blocked(finding, plan, "verification agent provider/model is missing")
+        computer_use_mode = _profile_computer_use_mode(self.profile)
         with EphemeralAppSandbox(self.profile, finding_dir) as app:
             assert app.repo_copy is not None
             assert app.root is not None
             transcript = finding_dir / "live-agent-transcript.jsonl"
-            computer_use_mode = _profile_computer_use_mode(self.profile)
             computer_use_bin = install_computer_use_commands(
                 computer_use_mode, app.root / "computer-use-bin"
             )
@@ -1050,11 +1050,8 @@ class LiveAgentVerifier:
         verdict = _verdict_from_payload(finding, plan, verdict_data, plugin=self.name)
         verdict.artifacts["transcript"] = str(finding_dir / "live-agent-transcript.jsonl")
         if _profile_computer_use_mode(self.profile) == COMPUTER_USE_DAYTONA:
-            daytona_policy = _daytona_computer_only_policy(result)
+            daytona_policy = _daytona_computer_use_policy(result)
             if daytona_policy:
-                details = daytona_policy[:5]
-                if len(daytona_policy) > len(details):
-                    details.append(f"... {len(daytona_policy) - len(details)} more violation(s)")
                 return RuntimeVerdict(
                     finding_id=finding.id,
                     title=finding.title,
@@ -1062,11 +1059,11 @@ class LiveAgentVerifier:
                     status=RUNTIME_BLOCKED,
                     confidence="low",
                     evidence=[
-                        "Daytona computer use was requested, but verification did not happen "
-                        "exclusively through cu-* computer-use commands.",
-                        *details,
+                        "Daytona computer use was requested, but the live-agent transcript did "
+                        "not include any cu-* computer-use command.",
+                        *daytona_policy,
                     ],
-                    error="missing or invalid Daytona computer-use evidence",
+                    error="missing Daytona computer-use evidence",
                     artifacts={"transcript": str(finding_dir / "live-agent-transcript.jsonl")},
                     plan=plan.to_dict(),
                 )
@@ -1276,6 +1273,7 @@ def _local_pi_env(
     if computer_use_bin:
         env.update(computer_use_agent_env(COMPUTER_USE_DAYTONA))
         env["PATH"] = f"{computer_use_bin}:{env.get('PATH', '')}"
+        _strip_daytona_sandbox_credentials(env)
     if agent_cfg.get("pi_config_dir"):
         assert app.root is not None
         pi_config_dir = Path(str(agent_cfg["pi_config_dir"]))
@@ -1289,6 +1287,13 @@ def _local_pi_env(
     return env
 
 
+def _strip_daytona_sandbox_credentials(env: dict[str, str]) -> None:
+    for key in list(env):
+        upper = key.upper()
+        if "DAYTONA" in upper or upper.startswith("SUPERAGENT"):
+            env.pop(key, None)
+
+
 def _profile_computer_use_mode(profile: AppRuntimeProfile) -> str:
     try:
         return normalize_computer_use_mode(str(profile.verification.get("computer_use") or "none"))
@@ -1297,8 +1302,7 @@ def _profile_computer_use_mode(profile: AppRuntimeProfile) -> str:
 
 
 def _live_agent_tools(computer_use: str) -> list[str]:
-    if normalize_computer_use_mode(computer_use) == COMPUTER_USE_DAYTONA:
-        return ["bash"]
+    normalize_computer_use_mode(computer_use)
     return ["read", "bash"]
 
 
@@ -1308,9 +1312,7 @@ def _localize_live_agent_paths(text: str, *, repo_path: Path, artifacts_path: Pa
     )
 
 
-def _daytona_computer_only_policy(result) -> list[str]:
-    violations: list[str] = []
-    saw_computer_use = False
+def _daytona_computer_use_policy(result) -> list[str]:
     for msg in getattr(result, "messages", []) or []:
         if msg.get("role") != "assistant":
             continue
@@ -1322,31 +1324,23 @@ def _daytona_computer_only_policy(result) -> list[str]:
                 continue
             name = str(block.get("name") or "")
             if name != "bash":
-                violations.append(f"non-computer tool used: {name}")
                 continue
             args = block.get("arguments")
             command = args.get("command") if isinstance(args, dict) else ""
-            if _bash_command_is_computer_use_only(str(command)):
-                saw_computer_use = True
-            else:
-                violations.append(f"non-computer bash command used: {command}")
-    if not saw_computer_use:
-        violations.insert(0, "no cu-* computer-use command was run")
-    return violations
+            if _bash_command_uses_daytona(str(command)):
+                return []
+    return ["no cu-* computer-use command was run"]
 
 
-def _bash_command_is_computer_use_only(command: str) -> bool:
-    if not command.strip():
-        return False
-    if any(token in command for token in ("|", "`", "$(")):
-        return False
+def _bash_command_uses_daytona(command: str) -> bool:
     for segment in re.split(r"\s*(?:&&|\|\||;|\n)\s*", command):
         segment = segment.strip()
         if not segment:
             continue
-        if segment.split()[0] not in DAYTONA_COMMANDS:
-            return False
-    return True
+        token = segment.split()[0]
+        if Path(token).name in DAYTONA_COMMANDS:
+            return True
+    return False
 
 
 def _extract_verdict_payload(text: str) -> dict[str, object] | None:
@@ -1427,11 +1421,13 @@ Daytona Computer Use:
 - The outer Superagent Daytona sandbox has already started Daytona Computer Use.
 - Do not start Xvfb, XFCE, x11vnc, noVNC, or a nested Daytona sandbox yourself.
 - Use bash-accessible local commands to control the existing desktop:
-  `cu-info`, `cu-screenshot`, `cu-click`, `cu-type`, `cu-key`, `cu-scroll`, and `cu-drag`.
-- Verification must happen only through these `cu-*` computer-use commands. Do not use the read tool,
-  do not inspect source files through shell commands, do not install dependencies, do not run tests,
-  and do not write reproduction scripts.
-- Your first bash actions must run `cu-info` and `cu-screenshot`.
+  `cu-info`, `cu-status`, `cu-display`, `cu-windows`, `cu-position`, `cu-screenshot`,
+  `cu-screenshot-region`, `cu-screenshot-compressed`, `cu-click`, `cu-right-click`,
+  `cu-double-click`, `cu-move`, `cu-type`, `cu-key`, `cu-hotkey`, `cu-scroll`, `cu-drag`,
+  `cu-a11y-*`, `cu-recording-*`, and `cu-api`.
+- You may use normal read/bash tools to understand the project, but every Daytona verification must
+  also exercise the live desktop through `cu-*` commands before accepting a verdict.
+- Your first computer-use bash actions should run `cu-info` and `cu-screenshot`.
 - Take another screenshot after desktop/UI actions, and use the image evidence to decide whether the
   action affected the expected screen.
 - Include the `cu-*` commands you ran and their artifact paths in the final runtime verdict evidence.
