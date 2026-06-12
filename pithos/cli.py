@@ -31,6 +31,7 @@ from . import sandbox
 
 DEFAULT_PROVIDER = "azure-openai-responses"
 DEFAULT_SANDBOX_MODE = "docker"
+COMPUTER_USE_BACKENDS = ("daytona",)
 AZURE_AUTH_MSG = (
     "error: no Azure OpenAI auth found. Set:\n"
     "  AZURE_OPENAI_API_KEY                  (required)\n"
@@ -163,6 +164,12 @@ def main(argv: list[str] | None = None) -> int:
             "outer environment"
         ),
     )
+    p_run.add_argument(
+        "--computer-use",
+        choices=COMPUTER_USE_BACKENDS,
+        default=os.environ.get("PITHOS_COMPUTER_USE"),
+        help="Enable a computer-use backend for live verification (currently: daytona)",
+    )
     p_run.add_argument("--votes", type=int, default=DEFAULT_REPO_VOTES)
     p_run.add_argument("--max-findings", type=int, default=12)
     p_run.add_argument(
@@ -278,6 +285,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
             f"error: invalid sandbox mode {args.sandbox_mode!r}; choose {allowed}", file=sys.stderr
         )
         return 1
+    if args.computer_use and args.computer_use not in COMPUTER_USE_BACKENDS:
+        allowed = ", ".join(COMPUTER_USE_BACKENDS)
+        print(
+            f"error: invalid computer-use backend {args.computer_use!r}; choose {allowed}",
+            file=sys.stderr,
+        )
+        return 1
 
     pi_config_dir = sandbox.resolve_pi_config_dir(args.pi_config_dir)
     agent_env, auth_error = _resolve_agent_env(args.provider, pi_config_dir)
@@ -313,6 +327,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "provider": args.provider,
             "model": args.model,
             "sandbox_mode": args.sandbox_mode,
+            "computer_use": args.computer_use,
             "advisories": args.advisories,
             "web": allow_web,
             "execute_app": args.execute_app,
@@ -328,6 +343,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     print(f"  provider:    {args.provider}", file=out)
     print(f"  model:       {args.model}", file=out)
     print(f"  sandbox:     {args.sandbox_mode}", file=out)
+    if args.computer_use:
+        print(f"  computer:    {args.computer_use}", file=out)
     if pi_config_dir:
         print(f"  pi config:   {pi_config_dir}", file=out)
     print(f"  advisories:  {args.advisories}", file=out)
@@ -369,6 +386,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 agent_env=agent_env,
                 pi_config_dir=pi_config_dir,
                 sandbox_mode=args.sandbox_mode,
+                computer_use=args.computer_use,
                 env_audit_report=env_audit_report,
                 event_sink=event_sink,
             )
@@ -402,6 +420,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             agent_env=agent_env,
             pi_config_dir=pi_config_dir,
             sandbox_mode=args.sandbox_mode,
+            computer_use=args.computer_use,
             preflight_result=runtime_preflight,
             env_audit_report=env_audit_report,
             event_sink=event_sink,

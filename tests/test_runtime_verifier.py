@@ -7,7 +7,7 @@ import json
 import sys
 from types import SimpleNamespace
 
-from pithos import runtime_plugins
+from pithos import runtime_daytona, runtime_plugins, runtime_verifier
 from pithos.events import EventSink
 from pithos.env_discovery import env_hint_report_from_agent_audit
 from pithos.runtime_artifacts import RuntimeFinding
@@ -311,6 +311,69 @@ const database = process.env.PITHOS_TEST_RUNTIME_DATABASE_URL;
     ) in setup
 
 
+def test_runtime_preflight_blocks_daytona_without_sdk_or_key(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    profile = repo / ".pithos" / "runtime.yaml"
+    profile.parent.mkdir()
+    profile.write_text(
+        """
+verification:
+  execute_app: true
+  agent_command: python verify.py
+environment:
+  sandbox: daytona
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("DAYTONA_API_KEY", raising=False)
+    monkeypatch.setattr(runtime_verifier.importlib.util, "find_spec", lambda name: None)
+
+    result = run_runtime_preflight(
+        repo_path=repo,
+        profile_path=profile,
+        results_dir=tmp_path / "out",
+        execute_app=True,
+    )
+
+    assert result.preflight["ready"] is False
+    assert result.preflight["sandbox_backend"] == "daytona"
+    assert "DAYTONA_API_KEY" in result.preflight["required_env"]
+    assert "DAYTONA_API_KEY" in result.preflight["missing_env"]
+    assert any("Daytona Python SDK" in issue for issue in result.preflight["issues"])
+    assert any("DAYTONA_API_KEY" in issue for issue in result.preflight["issues"])
+
+
+def test_runtime_preflight_computer_use_daytona_overrides_profile_sandbox(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    profile = repo / ".pithos" / "runtime.yaml"
+    profile.parent.mkdir()
+    profile.write_text(
+        """
+verification:
+  execute_app: true
+  agent_command: python verify.py
+environment:
+  sandbox: docker
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DAYTONA_API_KEY", "test-daytona-key")
+    monkeypatch.setattr(runtime_verifier.importlib.util, "find_spec", lambda name: object())
+
+    result = run_runtime_preflight(
+        repo_path=repo,
+        profile_path=profile,
+        results_dir=tmp_path / "out",
+        execute_app=True,
+        computer_use="daytona",
+    )
+
+    assert result.preflight["sandbox_backend"] == "daytona"
+    assert result.profile.environment["sandbox"] == "daytona"
+
+
 def test_runtime_preflight_uses_agent_env_audit_for_inferred_profiles(tmp_path, monkeypatch):
     repo = tmp_path / "app"
     repo.mkdir()
@@ -471,6 +534,162 @@ environment:
     assert (results / "runtime" / "F001" / "agent-command.json").exists()
 
 
+def test_live_verify_runs_agent_command_in_daytona(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    profile = repo / ".pithos" / "runtime.yaml"
+    profile.parent.mkdir()
+    profile.write_text(
+        """
+verification:
+  execute_app: true
+  agent_command: python verify_agent.py
+  computer:
+    enabled: true
+environment:
+  daytona:
+    snapshot: daytonaio/sandbox:0.6.0
+    record: true
+""",
+        encoding="utf-8",
+    )
+    results = tmp_path / "results" / "app" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    (results / "VULN-FINDINGS.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "F001",
+                    "title": "Generic live authorization bypass",
+                    "category": "authorization bypass",
+                    "files": ["src/server.ts"],
+                }
+            ]
+        )
+    )
+    (results / "TRIAGE.json").write_text(
+        json.dumps({"findings": [{"id": "F001", "title": "Generic live authorization bypass"}]})
+    )
+    monkeypatch.setenv("DAYTONA_API_KEY", "test-daytona-key")
+    monkeypatch.setattr(runtime_verifier.importlib.util, "find_spec", lambda name: object())
+
+    sandboxes = []
+
+    class FakeParams:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class FakeFS:
+        def __init__(self):
+            self.files = {}
+
+        def upload_file(self, file, remote_path, timeout=1800):
+            self.files[remote_path] = (
+                file.encode("utf-8")
+                if isinstance(file, str) and not file.endswith(".tar.gz")
+                else b"uploaded"
+            )
+
+        def download_file(self, remote_path):
+            return self.files[remote_path]
+
+    class FakeProcess:
+        def __init__(self, fs):
+            self.fs = fs
+            self.commands = []
+
+        def exec(self, command, cwd=None, env=None, timeout=None):
+            self.commands.append({"command": command, "cwd": cwd, "env": env or {}})
+            if command.startswith("test -f "):
+                path = command.removeprefix("test -f ").strip("'\"")
+                return SimpleNamespace(exit_code=0 if path in self.fs.files else 1, result="")
+            if env and env.get("PITHOS_VERDICT_JSON"):
+                self.fs.files[env["PITHOS_VERDICT_JSON"]] = json.dumps(
+                    {
+                        "status": "not_reproduced",
+                        "confidence": "high",
+                        "evidence": ["ran in Daytona"],
+                    }
+                ).encode("utf-8")
+            return SimpleNamespace(
+                exit_code=0,
+                result="ok",
+                artifacts=SimpleNamespace(stdout="ok", stderr=""),
+            )
+
+    class FakeRecording:
+        def start(self, label):
+            return SimpleNamespace(id="rec-1", name=label)
+
+        def stop(self, recording_id):
+            return SimpleNamespace(id=recording_id, duration_seconds=1.0)
+
+        def download(self, recording_id, local_path):
+            with open(local_path, "wb") as f:
+                f.write(b"recording")
+
+    class FakeComputerUse:
+        def __init__(self):
+            self.recording = FakeRecording()
+            self.started = False
+            self.stopped = False
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.stopped = True
+
+    class FakeSandbox:
+        id = "sandbox-1"
+        name = "pithos-test"
+
+        def __init__(self):
+            self.fs = FakeFS()
+            self.process = FakeProcess(self.fs)
+            self.computer_use = FakeComputerUse()
+            self.deleted = False
+
+    class FakeDaytona:
+        def create(self, params=None, timeout=60):
+            sandbox = FakeSandbox()
+            sandbox.params = params
+            sandbox.timeout = timeout
+            sandboxes.append(sandbox)
+            return sandbox
+
+        def delete(self, sandbox):
+            sandbox.deleted = True
+
+    monkeypatch.setattr(
+        runtime_daytona,
+        "_daytona_imports",
+        lambda: (FakeDaytona, FakeParams),
+    )
+
+    result = run_verify_repo(
+        triage_path=results,
+        profile_path=profile,
+        execute_app=True,
+        computer_use="daytona",
+    )
+    summary = json.loads((results / "runtime" / "runtime-summary.json").read_text())
+    finding_dir = results / "runtime" / "F001"
+
+    assert result.status == "completed"
+    assert result.verdicts[0].status == "not_reproduced"
+    assert summary["environment"]["sandbox_backend"] == "daytona"
+    assert sandboxes[0].computer_use.started is True
+    assert sandboxes[0].computer_use.stopped is True
+    assert sandboxes[0].deleted is True
+    assert json.loads((finding_dir / "agent-command.json").read_text())["backend"] == "daytona"
+    assert (finding_dir / "computer-session.json").exists()
+    assert (finding_dir / "computer-events.jsonl").exists()
+    assert (finding_dir / "recording.json").exists()
+    assert (finding_dir / "recording.mp4").exists()
+
+
 def test_live_verify_runs_external_side_effect_findings_in_staging(tmp_path):
     repo = tmp_path / "app"
     repo.mkdir()
@@ -560,6 +779,24 @@ def test_live_agent_prompt_uses_aggregated_required_env(tmp_path):
     assert "PITHOS_TEST_COPIED_TOKEN" in prompt
     assert "PITHOS_TEST_ATTACKER_TOKEN" in prompt
     assert "PITHOS_TEST_STRIPE_TOKEN" in prompt
+
+
+def test_live_agent_prompt_includes_computer_use_guidance(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    profile = AppRuntimeProfile(
+        repo_path=repo,
+        verification={"computer": {"enabled": True, "backend": "daytona"}},
+    )
+    finding = RuntimeFinding(id="F001", title="Browser authorization bypass")
+
+    prompt = runtime_plugins._live_agent_prompt(profile, finding)
+
+    assert '"computer": {' in prompt
+    assert '"backend": "daytona"' in prompt
+    assert "Computer use is enabled with backend `daytona`" in prompt
+    assert "UI state" in prompt
+    assert "recordings" in prompt
 
 
 def test_live_verify_runs_pi_agent_locally_without_docker(tmp_path, monkeypatch):

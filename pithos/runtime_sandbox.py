@@ -19,7 +19,7 @@ from typing import Any
 from . import agent_image, docker_ops, sandbox as agent_sandbox
 from .runtime_profile import AppRuntimeProfile, required_env_names
 
-RUNTIME_SANDBOX_BACKENDS = ("docker", "local")
+RUNTIME_SANDBOX_BACKENDS = ("docker", "local", "daytona")
 LEGACY_RUNTIME_SANDBOX_BACKENDS = {"subprocess": "local"}
 RUNTIME_SANDBOX_ENV = "PITHOS_RUNTIME_SANDBOX_BACKEND"
 
@@ -432,3 +432,13 @@ def _redact(text: str, env: dict[str, str]) -> str:
         ):
             redacted = redacted.replace(value, "<redacted>")
     return redacted
+
+
+def create_app_sandbox(profile: AppRuntimeProfile, out_dir: Path):
+    """Create the configured live-verification application sandbox."""
+    backend = normalize_runtime_sandbox_backend(runtime_sandbox_backend_value(profile))
+    if backend == "daytona":
+        from .runtime_daytona import DaytonaAppSandbox
+
+        return DaytonaAppSandbox(profile, out_dir)
+    return EphemeralAppSandbox(profile, out_dir)

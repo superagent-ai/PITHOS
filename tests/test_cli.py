@@ -155,6 +155,77 @@ def test_run_passes_sandbox_mode(tmp_path, monkeypatch):
     assert rc == 0
 
 
+def test_run_uses_computer_use_daytona_for_runtime(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    profile = tmp_path / "runtime.yaml"
+    profile.write_text("verification:\n  execute_app: true\n")
+    triage_dir = tmp_path / "results" / "repo" / "ts"
+    triage_dir.mkdir(parents=True)
+    (triage_dir / "TRIAGE.json").write_text('{"findings":[]}\n')
+
+    class Source:
+        original = str(repo)
+        path = repo
+        cloned = False
+        auth_used = False
+        ref = None
+
+    class ScanResult:
+        status = "completed"
+        findings = []
+        triage = {"findings": []}
+        out_dir = triage_dir
+        errors = []
+        advisory_report = SimpleNamespace(advisories=[], status="completed")
+
+    class VerifyResult:
+        status = "completed"
+
+    class PreflightResult:
+        out_dir = triage_dir / "verify"
+
+    async def fake_scan(**kwargs):
+        assert kwargs["sandbox_mode"] == "docker"
+        return ScanResult()
+
+    def fake_preflight(**kwargs):
+        assert kwargs["sandbox_mode"] == "docker"
+        assert kwargs["computer_use"] == "daytona"
+        return PreflightResult()
+
+    def fake_verify(**kwargs):
+        assert kwargs["sandbox_mode"] == "docker"
+        assert kwargs["computer_use"] == "daytona"
+        return VerifyResult()
+
+    monkeypatch.setattr(cli, "_resolve_agent_env", lambda provider, pi_config_dir=None: ({}, None))
+    monkeypatch.setattr(cli, "_provider_auth_status", lambda provider, pi_config_dir=None: True)
+    monkeypatch.setattr(cli, "resolve_repo_source", lambda *a, **k: Source())
+    monkeypatch.setattr(cli, "allocate_repo_run_dir", lambda results_dir, repo_path: triage_dir)
+    monkeypatch.setattr(cli, "run_runtime_preflight", fake_preflight)
+    monkeypatch.setattr(cli, "run_repo_static", fake_scan)
+    monkeypatch.setattr(cli, "run_verify_repo", fake_verify)
+
+    rc = cli.main(
+        [
+            "run",
+            str(repo),
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4-5",
+            "--execute-app",
+            "--computer-use",
+            "daytona",
+            "--runtime-profile",
+            str(profile),
+        ]
+    )
+
+    assert rc == 0
+
+
 def test_run_events_jsonl_keeps_stdout_machine_readable(tmp_path, monkeypatch, capsys):
     repo = tmp_path / "repo"
     repo.mkdir()

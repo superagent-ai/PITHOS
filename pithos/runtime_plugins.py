@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shlex
 import shutil
 import time
 import urllib.request
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Protocol
 
 from . import agent_image, docker_ops, sandbox as agent_sandbox
-from .agent import parse_xml_tag, run_agent, run_agent_process
+from .agent import AgentResult, parse_xml_tag, run_agent, run_agent_process
 from .events import NULL_EVENT_SINK
 from .runtime_artifacts import (
     RUNTIME_BLOCKED,
@@ -33,7 +34,7 @@ from .runtime_artifacts import (
     write_runtime_json,
 )
 from .runtime_profile import AppRuntimeProfile, required_env_names
-from .runtime_sandbox import EphemeralAppSandbox
+from .runtime_sandbox import EphemeralAppSandbox, create_app_sandbox
 
 
 class VerifierPlugin(Protocol):
@@ -859,7 +860,9 @@ class LiveAgentVerifier:
         finding_dir: Path,
         plan: VerificationPlan,
     ) -> RuntimeVerdict:
-        with EphemeralAppSandbox(self.profile, finding_dir) as app:
+        with create_app_sandbox(self.profile, finding_dir) as app:
+            if app.backend == "daytona":
+                return self._run_daytona_agent_command(app, command, finding, finding_dir, plan)
             assert app.repo_copy is not None
             agent_dir = app.repo_copy / ".pithos-live-verification"
             agent_dir.mkdir(parents=True, exist_ok=True)
@@ -919,6 +922,65 @@ class LiveAgentVerifier:
             )
         return _verdict_from_payload(finding, plan, verdict_data, plugin=self.name)
 
+    def _run_daytona_agent_command(
+        self,
+        app,
+        command: str,
+        finding: RuntimeFinding,
+        finding_dir: Path,
+        plan: VerificationPlan,
+    ) -> RuntimeVerdict:
+        agent_dir = f"{app.remote_repo}/.pithos-live-verification"
+        finding_path = f"{agent_dir}/finding.json"
+        output_path = f"{agent_dir}/verdict.json"
+        app.write_remote_text(finding_path, json.dumps(finding.to_dict(), indent=2) + "\n")
+        env_paths = {
+            "PITHOS_FINDING_JSON": finding_path,
+            "PITHOS_VERDICT_JSON": output_path,
+            "PITHOS_ARTIFACTS_DIR": agent_dir,
+        }
+        setup_results = app.prepare(build=bool(self.profile.build_command), seed=True)
+        app.start_services()
+        app.start_terminals()
+        if self.profile.start_command:
+            app.start(name="app")
+            if self.profile.healthcheck_url and not app.wait_healthcheck(timeout=60):
+                raise RuntimeError("healthcheck did not become ready")
+        result = app.run(
+            command,
+            timeout=int(self.profile.verification.get("agent_timeout_s") or 900),
+            extra_env=env_paths,
+        )
+        write_runtime_json(
+            finding_dir / "agent-command.json",
+            {
+                "command": command,
+                "backend": "daytona",
+                "setup": [r.to_dict() for r in setup_results],
+                "result": result.to_dict(),
+            },
+        )
+        payload = (
+            app.read_remote_text(output_path) if app.remote_exists(output_path) else result.stdout
+        )
+        verdict_data = _extract_verdict_payload(payload)
+        if not verdict_data:
+            return RuntimeVerdict(
+                finding_id=finding.id,
+                title=finding.title,
+                plugin=self.name,
+                status=RUNTIME_INCONCLUSIVE,
+                confidence="low",
+                evidence=[
+                    "Daytona verification command completed but did not emit a valid RuntimeVerdict JSON payload.",
+                    result.stdout[:1000],
+                ],
+                plan=plan.to_dict(),
+            )
+        verdict = _verdict_from_payload(finding, plan, verdict_data, plugin=self.name)
+        verdict.artifacts["computer_session"] = str(finding_dir / "computer-session.json")
+        return verdict
+
     def _run_pi_agent(
         self,
         agent_cfg: dict[str, object],
@@ -930,10 +992,13 @@ class LiveAgentVerifier:
         model = str(agent_cfg.get("model") or "")
         if not provider or not model:
             return self._blocked(finding, plan, "verification agent provider/model is missing")
-        with EphemeralAppSandbox(self.profile, finding_dir) as app:
+        with create_app_sandbox(self.profile, finding_dir) as app:
             assert app.repo_copy is not None
-            assert app.root is not None
             transcript = finding_dir / "live-agent-transcript.jsonl"
+            if app.backend == "daytona":
+                result = self._run_daytona_pi_process(agent_cfg, finding, app, transcript)
+                return self._verdict_from_agent_result(finding, finding_dir, plan, result)
+            assert app.root is not None
             if app.backend == "local":
                 result = asyncio.run(
                     run_agent_process(
@@ -998,6 +1063,54 @@ class LiveAgentVerifier:
             finally:
                 docker_ops.rm(container)
         return self._verdict_from_agent_result(finding, finding_dir, plan, result)
+
+    def _run_daytona_pi_process(
+        self,
+        agent_cfg: dict[str, object],
+        finding: RuntimeFinding,
+        app,
+        transcript: Path,
+    ) -> AgentResult:
+        provider = str(agent_cfg.get("provider") or "")
+        model = str(agent_cfg.get("model") or "")
+        session_id = f"pithos-daytona-{finding.id.lower()}-{int(time.time())}"
+        command_parts = [
+            "pi",
+            "--mode",
+            "json",
+            "--provider",
+            provider,
+            "--model",
+            model,
+            "--session-dir",
+            "/work/.pi-sessions",
+            "--session-id",
+            session_id,
+            "--no-extensions",
+            "--tools",
+            "read,bash",
+            "--system-prompt",
+            _live_agent_system_prompt(),
+            _live_agent_prompt(self.profile, finding),
+        ]
+        command = " ".join(shlex.quote(part) for part in command_parts)
+        env = {**agent_sandbox.container_env({}), **app.verification_env()}
+        result = app.run(
+            command,
+            timeout=int(self.profile.verification.get("agent_timeout_s") or 900),
+            extra_env=env,
+        )
+        agent_result = _agent_result_from_pi_jsonl(
+            result.stdout,
+            transcript,
+            error=(
+                f"Daytona pi exited with status {result.returncode}: {result.stderr[:1000]}"
+                if result.returncode != 0
+                else None
+            ),
+        )
+        agent_result.session_id = agent_result.session_id or session_id
+        return agent_result
 
     def _verdict_from_agent_result(
         self,
@@ -1240,6 +1353,37 @@ def _local_pi_env(app: EphemeralAppSandbox, agent_cfg: dict[str, object]) -> dic
     return env
 
 
+def _agent_result_from_pi_jsonl(
+    stdout: str,
+    transcript_path: Path,
+    *,
+    error: str | None = None,
+) -> AgentResult:
+    result = AgentResult(error=error)
+    transcript_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(transcript_path, "w", encoding="utf-8") as transcript:
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            etype = event.get("type")
+            if etype == "message_end" and isinstance(event.get("message"), dict):
+                msg = event["message"]
+                result.messages.append(msg)
+                transcript.write(json.dumps(msg) + "\n")
+            elif etype == "session" and event.get("id"):
+                result.session_id = str(event["id"])
+            elif etype == "agent_end":
+                result.result_message = event
+    if not result.messages and stdout.strip():
+        result.messages.append(
+            {"role": "assistant", "content": [{"type": "text", "text": stdout.strip()}]}
+        )
+        transcript_path.write_text(json.dumps(result.messages[0]) + "\n", encoding="utf-8")
+    return result
+
+
 def _localize_live_agent_paths(text: str, *, repo_path: Path, artifacts_path: Path) -> str:
     return text.replace("/work/repo", str(repo_path)).replace(
         "/work/artifacts", str(artifacts_path)
@@ -1318,6 +1462,7 @@ Hard requirements:
 
 
 def _live_agent_prompt(profile: AppRuntimeProfile, finding: RuntimeFinding) -> str:
+    computer = dict(profile.verification.get("computer") or {})
     profile_summary = {
         "install": profile.install_command,
         "build": profile.build_command,
@@ -1329,7 +1474,9 @@ def _live_agent_prompt(profile: AppRuntimeProfile, finding: RuntimeFinding) -> s
         "terminals": profile.terminals,
         "personas": profile.personas,
         "mocks": profile.mocks,
+        "computer": computer,
     }
+    computer_guidance = _computer_guidance(computer)
     return f"""\
 Verify this PITHOS finding against the live project mounted at /work/repo.
 
@@ -1341,6 +1488,7 @@ Runtime profile:
 
 Use the repo's own tests, scripts, commands, app startup, database clients, workers, queues,
 browser-like requests, or local mocks as appropriate. You decide the reproduction workflow.
+{computer_guidance}
 
 Write any supporting evidence under /work/artifacts. Return only:
 <runtime_verdict_json>
@@ -1355,4 +1503,17 @@ Write any supporting evidence under /work/artifacts. Return only:
   "artifacts": {{}}
 }}
 </runtime_verdict_json>
+"""
+
+
+def _computer_guidance(computer: dict[str, object]) -> str:
+    if not computer.get("enabled"):
+        return ""
+    backend = str(computer.get("backend") or "configured")
+    return f"""
+Computer use is enabled with backend `{backend}`. Prefer the computer-enabled browser/desktop
+workflow for findings that require UI state, redirects, cookies, multi-persona browser sessions,
+or visual confirmation. Capture the concrete user action path and cite any screenshots,
+recordings, DOM/browser signals, command output, or files written under /work/artifacts in the
+verdict evidence.
 """

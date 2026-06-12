@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import time
+import importlib.util
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,6 +68,7 @@ def run_runtime_preflight(
     agent_env: dict[str, str] | None = None,
     pi_config_dir: Path | None = None,
     sandbox_mode: str | None = None,
+    computer_use: str | None = None,
     env_audit_report: EnvHintReport | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> RuntimePreflightResult:
@@ -82,6 +84,7 @@ def run_runtime_preflight(
         agent_env=agent_env,
         pi_config_dir=pi_config_dir,
         sandbox_mode=sandbox_mode,
+        computer_use=computer_use,
         env_audit_report=env_audit_report,
         event_sink=event_sink,
         emit_events=True,
@@ -102,6 +105,7 @@ def run_verify_repo(
     agent_env: dict[str, str] | None = None,
     pi_config_dir: Path | None = None,
     sandbox_mode: str | None = None,
+    computer_use: str | None = None,
     preflight_result: RuntimePreflightResult | None = None,
     env_audit_report: EnvHintReport | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
@@ -136,6 +140,7 @@ def run_verify_repo(
             agent_env=agent_env,
             pi_config_dir=pi_config_dir,
             sandbox_mode=sandbox_mode,
+            computer_use=computer_use,
             env_audit_report=env_audit_report,
             event_sink=event_sink,
             emit_events=False,
@@ -243,6 +248,7 @@ def _run_runtime_preflight(
     agent_env: dict[str, str] | None,
     pi_config_dir: Path | None,
     sandbox_mode: str | None,
+    computer_use: str | None,
     env_audit_report: EnvHintReport | None,
     event_sink: EventSinkLike,
     emit_events: bool,
@@ -269,6 +275,7 @@ def _run_runtime_preflight(
         provider=provider,
         model=model,
         sandbox_mode=sandbox_mode,
+        computer_use=computer_use,
         env_audit_report=env_audit_report,
     )
     profile = _profile_with_runtime_context(
@@ -280,6 +287,7 @@ def _run_runtime_preflight(
         model=model,
         agent_env=agent_env,
         pi_config_dir=pi_config_dir,
+        computer_use=computer_use,
     )
     _write_runtime_preflight_artifacts(
         out_dir,
@@ -318,6 +326,7 @@ def _profile_with_runtime_context(
     model: str | None,
     agent_env: dict[str, str] | None,
     pi_config_dir: Path | None,
+    computer_use: str | None,
 ) -> AppRuntimeProfile:
     agent_config = {}
     if execute_app and provider and model:
@@ -329,7 +338,7 @@ def _profile_with_runtime_context(
             "auth_env_keys": sorted((agent_env or {}).keys()),
         }
     environment = dict(profile.environment)
-    if preflight["sandbox_backend"] in {"docker", "local"}:
+    if preflight["sandbox_backend"] in {"docker", "local", "daytona"}:
         environment["sandbox"] = preflight["sandbox_backend"]
     required_env = (
         list(preflight.get("required_env") or profile.required_env)
@@ -345,6 +354,7 @@ def _profile_with_runtime_context(
             "execute_app": execute_app,
             "allow_inferred_runtime": allow_inferred_runtime,
             "preflight": preflight,
+            "computer": _profile_computer_config(profile, computer_use),
             "agent": {**dict(profile.verification.get("agent") or {}), **agent_config},
         },
     )
@@ -397,6 +407,9 @@ def _emit_existing_runtime_artifacts(
         "plan.json": "runtime_plan",
         "probe.json": "runtime_probe",
         "agent-command.json": "runtime_agent_command",
+        "computer-session.json": "runtime_computer_session",
+        "computer-events.jsonl": "runtime_computer_events",
+        "recording.json": "runtime_computer_recording",
         "live-agent-transcript.jsonl": "runtime_live_agent_transcript",
         "live-agent-output.txt": "runtime_live_agent_output",
         "verdict.json": "runtime_verdict",
@@ -498,27 +511,34 @@ def _environment_preflight(
     provider: str | None,
     model: str | None,
     sandbox_mode: str | None,
+    computer_use: str | None,
     env_audit_report: EnvHintReport | None,
 ) -> dict[str, Any]:
     deterministic_report = collect_env_hints(profile.repo_path)
-    required = _preflight_required_env(profile, env_audit_report)
-    missing = [name for name in required if not os.environ.get(name)]
-    env_sources = _env_sources(
-        required,
-        profile,
-        _merged_env_sources(deterministic_report, env_audit_report),
-    )
     issues: list[str] = []
     warnings: list[str] = []
-    raw_backend = runtime_sandbox_backend_value(profile, default=sandbox_mode)
+    raw_backend = (
+        "daytona"
+        if _normal_computer_use(computer_use) == "daytona"
+        else runtime_sandbox_backend_value(profile, default=sandbox_mode)
+    )
     try:
         backend = normalize_runtime_sandbox_backend(raw_backend)
     except RuntimeError:
         backend = str(raw_backend)
         if execute_app:
             issues.append(
-                f"unsupported runtime sandbox backend: {raw_backend}; choose docker or local"
+                f"unsupported runtime sandbox backend: {raw_backend}; choose docker, local, or daytona"
             )
+    required = _preflight_required_env(profile, env_audit_report)
+    if execute_app and backend == "daytona" and "DAYTONA_API_KEY" not in required:
+        required = sorted({*required, "DAYTONA_API_KEY"})
+    missing = [name for name in required if not os.environ.get(name)]
+    env_sources = _env_sources(
+        required,
+        profile,
+        _merged_env_sources(deterministic_report, env_audit_report),
+    )
     if execute_app and backend == "docker" and not shutil.which("docker"):
         issues.append("Docker runtime sandbox requested but docker is not installed")
     if execute_app and backend == "local":
@@ -530,6 +550,13 @@ def _environment_preflight(
                 "environment and is not isolated"
             )
         )
+    if execute_app and backend == "daytona":
+        if importlib.util.find_spec("daytona") is None:
+            issues.append(
+                "Daytona runtime sandbox requested but the Daytona Python SDK is not installed"
+            )
+        if not os.environ.get("DAYTONA_API_KEY"):
+            issues.append("Daytona runtime sandbox requested but DAYTONA_API_KEY is missing")
     if execute_app and profile.inferred and not allow_inferred_runtime:
         issues.append(
             "live verification requires an explicit .pithos/runtime.yaml profile "
@@ -576,6 +603,8 @@ def _environment_preflight(
         "start": profile.start_command,
         "healthcheck": profile.healthcheck_url,
         "sandbox_backend": backend,
+        "computer_use": _normal_computer_use(computer_use),
+        "daytona": _daytona_preflight(profile) if backend == "daytona" else None,
         "terminals": profile.terminals,
         "services": sorted(profile.services.keys()),
         "mocks": sorted(profile.mocks.keys()),
@@ -596,6 +625,36 @@ def _preflight_required_env(
     if profile.inferred and env_audit_report and env_audit_report.required_names():
         return env_audit_report.required_names()
     return required_env_names(profile)
+
+
+def _daytona_preflight(profile: AppRuntimeProfile) -> dict[str, Any]:
+    config = profile.environment.get("daytona")
+    config = config if isinstance(config, dict) else {}
+    computer = profile.verification.get("computer")
+    computer = computer if isinstance(computer, dict) else {}
+    return {
+        "snapshot": config.get("snapshot"),
+        "record": bool(config.get("record")),
+        "computer_enabled": bool(computer.get("enabled")),
+        "retain": bool(config.get("retain") or config.get("debug_retain")),
+    }
+
+
+def _normal_computer_use(computer_use: str | None) -> str | None:
+    if not computer_use:
+        return None
+    value = str(computer_use).strip().lower()
+    return value or None
+
+
+def _profile_computer_config(
+    profile: AppRuntimeProfile,
+    computer_use: str | None,
+) -> dict[str, Any]:
+    config = dict(profile.verification.get("computer") or {})
+    if _normal_computer_use(computer_use) == "daytona":
+        config.update({"enabled": True, "backend": "daytona"})
+    return config
 
 
 def _merged_env_sources(
