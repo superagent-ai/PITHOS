@@ -131,6 +131,17 @@ def test_run_stage_returns_assistant_text_when_tag_missing(tmp_path):
     assert events[0]["stage"] == "repo:scan"
 
 
+def test_stage_system_prompt_includes_hexstrike_instructions():
+    prompt = repo_runner._stage_system_prompt()
+
+    assert "## HexStrike MCP" in prompt
+    assert "runner starts HexStrike before PITHOS" in prompt
+    assert "http://127.0.0.1:8888/health" in prompt
+    assert "Do not start, reinstall, or reconfigure HexStrike" in prompt
+    assert "additional" in prompt
+    assert "Daytona/HexStrike sandboxes" in prompt
+
+
 def test_run_repo_env_audit_writes_artifacts(tmp_path, monkeypatch):
     repo = tmp_path / "app"
     repo.mkdir()
