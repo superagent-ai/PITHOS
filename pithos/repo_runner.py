@@ -277,6 +277,42 @@ def _normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def _merge_triage_with_findings(
+    triage: dict[str, Any], findings: list[dict[str, Any]]
+) -> dict[str, Any]:
+    triage_items = triage.get("findings")
+    if not isinstance(triage_items, list):
+        return triage
+    static_by_id = {
+        str(item.get("id")): item
+        for item in findings
+        if isinstance(item, dict) and item.get("id")
+    }
+    merged_items: list[Any] = []
+    for item in triage_items:
+        if not isinstance(item, dict):
+            merged_items.append(item)
+            continue
+        base = dict(static_by_id.get(str(item.get("id")), {}))
+        base.update(item)
+        static = static_by_id.get(str(item.get("id")), {})
+        for key in (
+            "title",
+            "summary",
+            "category",
+            "files",
+            "evidence",
+            "exploit_scenario",
+            "recommendation",
+            "assumptions",
+            "github_advisory",
+        ):
+            if not base.get(key) and static.get(key):
+                base[key] = static[key]
+        merged_items.append(base)
+    return {**triage, "findings": merged_items}
+
+
 def _write(
     path: Path,
     content: str,
@@ -586,6 +622,17 @@ For each finding, decide:
 - evidence
 - residual_uncertainty
 - recommended_next_step (no patch/diff)
+
+Preserve these fields from the candidate finding whenever present:
+
+- title
+- summary
+- category
+- files
+- exploit_scenario
+- recommendation
+- assumptions
+- github_advisory
 
 ## Output Contract
 
@@ -1084,6 +1131,7 @@ async def run_repo_static(
             triage = repaired_value
     else:
         triage = triage_value
+    triage = _merge_triage_with_findings(triage, findings)
     triage_markdown = parse_xml_tag(triage_text, "triage_markdown") or triage_text
     _write(
         out_dir / "TRIAGE.json",

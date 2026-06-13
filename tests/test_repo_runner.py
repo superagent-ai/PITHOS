@@ -228,7 +228,10 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     assert written_finding["severity"] == "high"
     assert written_finding["summary"] == "Missing auth"
     assert written_finding["github_advisory"]["summary"] == "Missing auth"
-    assert json.loads((result.out_dir / "TRIAGE.json").read_text())["summary"]["confirmed"] == 1
+    written_triage = json.loads((result.out_dir / "TRIAGE.json").read_text())
+    assert written_triage["summary"]["confirmed"] == 1
+    assert written_triage["findings"][0]["github_advisory"]["summary"] == "Missing auth"
+    assert written_triage["findings"][0]["files"] == ["app.ts"]
     summary = json.loads((result.out_dir / "run-summary.json").read_text())
     assert summary["advisories"]["enabled"] is True
     assert summary["artifacts"]["dependency_advisories_json"] == "DEPENDENCY-ADVISORIES.json"
