@@ -720,8 +720,13 @@ environment:
 
     async def fake_run_agent_process(prompt, **kwargs):
         assert kwargs["tools"] == ["read", "bash"]
+        assert "Mandatory Daytona Desktop Verification" in prompt
+        assert "Open and use desktop-visible tools for verification" in prompt
+        assert "open a browser to the local URL" in prompt
+        assert "visible terminal" in prompt
         assert "Daytona Computer Use" in kwargs["system_prompt"]
-        assert "also exercise the live desktop through `cu-*` commands" in kwargs["system_prompt"]
+        assert "verified through visible desktop interaction" in kwargs["system_prompt"]
+        assert "Cursor agent verifying a feature" in kwargs["system_prompt"]
         assert "cu-right-click" in kwargs["system_prompt"]
         assert "cu-api" in kwargs["system_prompt"]
         assert "cu-screenshot" in kwargs["system_prompt"]

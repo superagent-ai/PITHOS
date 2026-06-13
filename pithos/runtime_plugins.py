@@ -1312,6 +1312,39 @@ def _localize_live_agent_paths(text: str, *, repo_path: Path, artifacts_path: Pa
     )
 
 
+def _live_agent_daytona_prompt(profile: AppRuntimeProfile) -> str:
+    if _profile_computer_use_mode(profile) != COMPUTER_USE_DAYTONA:
+        return ""
+    return """\
+## Mandatory Daytona Desktop Verification
+
+Verify this finding the way a Cursor agent verifies a feature: use the computer, open visible tools,
+interact with the live software, and produce screenshot-backed evidence.
+
+Required workflow:
+
+1. Start with computer visibility:
+
+```bash
+cu-info && cu-screenshot /work/artifacts/agent-initial-screenshot.png --show-cursor
+```
+
+2. Use normal `read` and `bash` tools when needed to understand or set up the project, but do not
+   accept or reject the finding from source review, typechecking, unit tests, or headless scripts alone.
+3. Open and use desktop-visible tools for verification:
+   - For web/app behavior, start the app if needed, open a browser to the local URL, click/type through
+     the vulnerable or protected flow, and capture before/after screenshots.
+   - For terminal-only behavior, open or focus a visible terminal, run the relevant command flow there,
+     and capture screenshots of the terminal evidence.
+   - Use `cu-click`, `cu-right-click`, `cu-double-click`, `cu-type`, `cu-key`, `cu-hotkey`,
+     `cu-scroll`, `cu-drag`, `cu-position`, `cu-windows`, `cu-a11y-*`, and screenshots as needed.
+4. The final verdict must cite the `cu-*` commands, screenshots, and visible desktop observations that
+   confirm, disprove, or block the finding. A verdict based only on `read`, `grep`, package install,
+   build, test, or a reproduction script is invalid for Daytona computer-use verification.
+
+"""
+
+
 def _daytona_computer_use_policy(result) -> list[str]:
     for msg in getattr(result, "messages", []) or []:
         if msg.get("role") != "assistant":
@@ -1425,9 +1458,11 @@ Daytona Computer Use:
   `cu-screenshot-region`, `cu-screenshot-compressed`, `cu-click`, `cu-right-click`,
   `cu-double-click`, `cu-move`, `cu-type`, `cu-key`, `cu-hotkey`, `cu-scroll`, `cu-drag`,
   `cu-a11y-*`, `cu-recording-*`, and `cu-api`.
-- You may use normal read/bash tools to understand the project, but every Daytona verification must
-  also exercise the live desktop through `cu-*` commands before accepting a verdict.
+- You may use normal read/bash tools to understand or set up the project, but every Daytona verdict
+  must be verified through visible desktop interaction: browser flows, terminal flows, screenshots,
+  accessibility tree evidence, or other `cu-*` observations.
 - Your first computer-use bash actions should run `cu-info` and `cu-screenshot`.
+- Open/use browser or terminal windows as needed, like a Cursor agent verifying a feature in its VM.
 - Take another screenshot after desktop/UI actions, and use the image evidence to decide whether the
   action affected the expected screen.
 - Include the `cu-*` commands you ran and their artifact paths in the final runtime verdict evidence.
@@ -1454,6 +1489,7 @@ def _live_agent_prompt(profile: AppRuntimeProfile, finding: RuntimeFinding) -> s
     return f"""\
 Verify this PITHOS finding against the live project mounted at /work/repo.
 
+{_live_agent_daytona_prompt(profile)}
 Finding:
 {json.dumps(finding.to_dict(), indent=2)}
 
