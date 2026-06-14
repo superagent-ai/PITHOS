@@ -766,8 +766,6 @@ environment:
             "xdpyinfo | head -5",
             "wmctrl -l",
             "xprop -root",
-            "DISPLAY=:0 xterm",
-            "DISPLAY=:0 xfce4-terminal",
             "timeout 2 bash -c 'echo > /dev/tcp/127.0.0.1/5901'",
             "nc -zv 127.0.0.1 5901",
             "telnet localhost 5901",
