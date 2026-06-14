@@ -136,6 +136,9 @@ def test_stage_system_prompt_includes_hexstrike_instructions():
 
     assert "## HexStrike MCP" in prompt
     assert "runner starts HexStrike before PITHOS" in prompt
+    assert "actively use the `hexstrike-ai` MCP server" in prompt
+    assert "Do not treat HexStrike as optional background context" in prompt
+    assert "HexStrike was unavailable" in prompt
     assert "http://127.0.0.1:8888/health" in prompt
     assert "Do not start, reinstall, or reconfigure HexStrike" in prompt
     assert "additional" in prompt

@@ -340,15 +340,18 @@ HexStrike AI MCP is available in this Daytona sandbox. The runner starts HexStri
 health-checks it at `http://127.0.0.1:8888/health`, and installs/configures the MCP adapter. Use it
 only for authorized analysis of the mounted target repository and local/sandbox resources.
 
-When HexStrike is useful:
+Required HexStrike behavior:
 
-- Reconnaissance and attack-surface mapping that benefits from specialized security tooling.
-- Validation of candidate findings with safe, in-scope checks.
-- Evidence collection for exploitability, impact, and remediation.
+- For reconnaissance, scan, and triage stages, actively use the `hexstrike-ai` MCP server when Pi
+  exposes it. Do not treat HexStrike as optional background context.
+- Use HexStrike for attack-surface mapping, security-tool-assisted validation, safe in-scope checks,
+  and evidence collection for exploitability, impact, and remediation.
+- If Pi does not expose a `hexstrike-ai` MCP server or tool calls fail, explicitly record that
+  HexStrike was unavailable and continue with built-in read/grep/find/bash tools.
 
 How to use it:
 
-1. Use the already-configured `hexstrike-ai` MCP server if Pi exposes it.
+1. First check for and use the already-configured `hexstrike-ai` MCP server if Pi exposes it.
 2. Do not start, reinstall, or reconfigure HexStrike during normal verification.
 3. If diagnosing a missing connection, first check the existing local server:
    `curl -fsS http://127.0.0.1:8888/health`
