@@ -85,7 +85,7 @@ class DockerExecutionBackend:
                 progress_prefix=progress_prefix,
                 tools=_stage_tools(tools, allow_web=allow_web),
                 system_prompt=system_prompt,
-                enable_extensions=allow_web,
+                enable_extensions=allow_web or pi_config_dir is not None,
                 event_sink=event_sink,
             )
             return _stage_output(result, primary_tag)
@@ -151,7 +151,7 @@ class LocalExecutionBackend:
                 progress_prefix=progress_prefix,
                 tools=_stage_tools(tools, allow_web=allow_web),
                 system_prompt=_localize_repo_path(system_prompt, repo_copy),
-                enable_extensions=allow_web,
+                enable_extensions=allow_web or pi_config_dir is not None,
                 event_sink=event_sink,
             )
             return _stage_output(result, primary_tag)
