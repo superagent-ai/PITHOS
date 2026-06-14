@@ -133,7 +133,9 @@ Useful flags:
 Use `--computer-use daytona` only for live runtime verification inside a Superagent-provided Daytona
 outer sandbox where Superagent has already started Computer Use and installed the `cu-*` primitives.
 PITHOS must not create `cu-*` shims, require `PITHOS_DAYTONA_TOOLBOX_URL`, require a client-provided
-Toolbox URL, or start Xvfb, XFCE, x11vnc, noVNC, or a nested Daytona sandbox.
+Toolbox URL, run `/usr/local/bin/daytona`, kill Daytona processes, start Xvfb, start XFCE, start
+x11vnc, start noVNC, restart Daytona services, restart Computer Use, or create a nested Daytona
+sandbox.
 
 When Daytona computer use is requested, enforce all of the following behavior:
 
@@ -147,6 +149,12 @@ When Daytona computer use is requested, enforce all of the following behavior:
 - Run or require a smoke check (`cu-info`) before relying on Daytona Computer Use. If the
   Superagent-provided commands are unavailable, mark runtime verification blocked with a clear setup
   error instead of silently falling back to non-UI verification.
+- If a `cu-*` command reports `connection is shut down`, the live agent must stop computer-use
+  attempts and emit a blocked verdict for Daytona computer-use infrastructure failure. Do not let it
+  try to recover by killing `/usr/local/lib/daytona-computer-use`, killing `/usr/local/bin/daytona`,
+  killing PID 1, running `/usr/local/bin/daytona`, or restarting Xvfb, x11vnc, noVNC, xfce, Daytona
+  services, or Computer Use. This must be enforced by the live-agent message guard, not only by prompt
+  wording.
 - Route findings that need browser, desktop, terminal UI, OAuth/device flow, or visual interaction
   through the live-agent path when Daytona computer use is requested. Deterministic source-oracle
   plugins may still run for purely static/source-verifiable findings, but they must not be presented as

@@ -41,7 +41,7 @@ import re
 import sys
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .events import NULL_EVENT_SINK, EventSinkLike
 
@@ -284,6 +284,7 @@ HERMETIC_FLAGS = [
 # Sessions live inside the (ephemeral) container so a transient-failure resume
 # can reload full context with --session-id.
 SESSION_DIR = "/work/.pi-sessions"
+MessageGuard = Callable[[dict], str | None]
 
 
 async def run_agent_process(
@@ -302,6 +303,7 @@ async def run_agent_process(
     tools: list[str] | None = None,
     system_prompt: str | None = None,
     enable_extensions: bool = False,
+    message_guard: MessageGuard | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> AgentResult:
     """Run a pi coding-agent session via a prepared command launcher.
@@ -402,6 +404,20 @@ async def run_agent_process(
                         if transcript_file:
                             transcript_file.write(json.dumps(_truncate_tool_results(msg)) + "\n")
                             transcript_file.flush()
+                        if message_guard and (blocked_reason := message_guard(msg)):
+                            result.error = blocked_reason
+                            event_sink.emit(
+                                "agent_error",
+                                {
+                                    "attempt": attempt,
+                                    "error_type": "MessageGuard",
+                                    "error": blocked_reason,
+                                },
+                                stage=stage,
+                            )
+                            proc.terminate()
+                            await proc.wait()
+                            return result
                         if msg.get("role") == "assistant":
                             assistant_count += 1
                             tool_call_count += sum(
@@ -519,6 +535,7 @@ async def run_agent(
     tools: list[str] | None = None,
     system_prompt: str | None = None,
     enable_extensions: bool = False,
+    message_guard: MessageGuard | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> AgentResult:
     """Run a pi coding-agent session via ``docker exec`` inside ``container``.
@@ -556,5 +573,6 @@ async def run_agent(
         tools=tools,
         system_prompt=system_prompt,
         enable_extensions=enable_extensions,
+        message_guard=message_guard,
         event_sink=event_sink,
     )

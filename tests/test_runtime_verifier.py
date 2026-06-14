@@ -725,6 +725,9 @@ environment:
         assert "visible terminal" in prompt
         assert "Kimi K2.6" in prompt
         assert "cu-a11y-tree" in prompt
+        assert "Do not kill" in prompt
+        assert "/usr/local/lib/daytona-computer-use" in prompt
+        assert "connection is shut down" in prompt
         assert "Daytona Computer Use" in kwargs["system_prompt"]
         assert "Superagent Daytona sandbox" in kwargs["system_prompt"]
         assert "installed the" in kwargs["system_prompt"]
@@ -736,6 +739,9 @@ environment:
         assert "Do not create `cu-*` wrappers" in kwargs["system_prompt"]
         assert "Kimi K2.6" in kwargs["system_prompt"]
         assert "cu-a11y-tree" in kwargs["system_prompt"]
+        assert "Do not kill `/usr/local/lib/daytona-computer-use`" in kwargs["system_prompt"]
+        assert "Do not run" in kwargs["system_prompt"]
+        assert "connection is shut down" in kwargs["system_prompt"]
         assert kwargs["env"]["PITHOS_COMPUTER_USE"] == "daytona"
         assert kwargs["env"][VERIFIER_PROVIDER_ENV] == "anthropic"
         assert kwargs["env"][VERIFIER_MODEL_ENV] == "claude-sonnet-4-5"
@@ -744,6 +750,38 @@ environment:
         assert "DAYTONA_JWT_TOKEN" not in kwargs["env"]
         assert "SUPERAGENT_API_KEY" not in kwargs["env"]
         assert "computer-use-bin" not in kwargs["env"].get("PATH", "")
+        guard = kwargs["message_guard"]
+        assert guard is not None
+        for command in (
+            "kill -9 $(pgrep daytona)",
+            "pkill -f daytona",
+            "killall daytona",
+            "kill -9 $(pgrep daytona-computer-use)",
+            "/usr/local/bin/daytona status",
+            "/usr/local/lib/daytona-computer-use --help",
+        ):
+            reason = guard(
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "name": "bash",
+                            "arguments": {"command": command},
+                        }
+                    ],
+                }
+            )
+            assert reason is not None
+            assert "Daytona computer-use guard blocked" in reason
+        reason = guard(
+            {
+                "role": "toolResult",
+                "content": [{"type": "text", "text": "cu-info: connection is shut down"}],
+            }
+        )
+        assert reason is not None
+        assert "infrastructure unavailable" in reason
         payload = json.dumps(
             {
                 "status": "not_reproduced",
@@ -868,6 +906,72 @@ environment:
 
     assert result.verdicts[0].status == "blocked"
     assert result.verdicts[0].error == "missing Daytona computer-use evidence"
+
+
+def test_daytona_guard_error_blocks_live_agent_verdict(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    profile = repo / ".pithos" / "runtime.yaml"
+    profile.parent.mkdir()
+    profile.write_text(
+        """
+verification:
+  execute_app: true
+environment:
+  sandbox: local
+""",
+        encoding="utf-8",
+    )
+    results = tmp_path / "results" / "app" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    (results / "VULN-FINDINGS.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "F001",
+                    "title": "Generic live authorization bypass",
+                    "category": "authorization bypass",
+                    "files": ["src/server.ts"],
+                }
+            ]
+        )
+    )
+    (results / "TRIAGE.json").write_text(
+        json.dumps({"findings": [{"id": "F001", "title": "Generic live authorization bypass"}]})
+    )
+
+    error = (
+        "Daytona computer-use guard blocked bash command: "
+        "attempted to kill Daytona computer-use processes"
+    )
+
+    async def fake_run_agent_process(prompt, **kwargs):
+        return SimpleNamespace(
+            error=error,
+            messages=[],
+            last_assistant_message="",
+            find_tagged_message=lambda _tag: "",
+        )
+
+    monkeypatch.setattr(runtime_plugins, "run_agent_process", fake_run_agent_process)
+    monkeypatch.setattr(
+        runtime_plugins.docker_ops,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker was called")),
+    )
+
+    result = run_verify_repo(
+        triage_path=results,
+        execute_app=True,
+        provider="anthropic",
+        model="claude-sonnet-4-5",
+        sandbox_mode="local",
+        computer_use="daytona",
+    )
+
+    assert result.verdicts[0].status == "blocked"
+    assert result.verdicts[0].error == error
 
 
 def test_daytona_computer_use_allows_source_work_with_cu_evidence(tmp_path, monkeypatch):

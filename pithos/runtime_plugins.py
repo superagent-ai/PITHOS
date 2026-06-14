@@ -16,7 +16,7 @@ import shutil
 import time
 import urllib.request
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 
 from . import agent_image, docker_ops, sandbox as agent_sandbox
 from .agent import parse_xml_tag, run_agent, run_agent_process
@@ -972,6 +972,7 @@ class LiveAgentVerifier:
                             repo_path=app.repo_copy,
                             artifacts_path=finding_dir,
                         ),
+                        message_guard=_live_agent_message_guard(computer_use_mode),
                         event_sink=getattr(self, "event_sink", NULL_EVENT_SINK),
                     )
                 )
@@ -1009,6 +1010,7 @@ class LiveAgentVerifier:
                         progress_prefix=f"[verify:{finding.id}]",
                         tools=_live_agent_tools(computer_use_mode),
                         system_prompt=_live_agent_system_prompt(computer_use_mode),
+                        message_guard=_live_agent_message_guard(computer_use_mode),
                         event_sink=getattr(self, "event_sink", NULL_EVENT_SINK),
                     )
                 )
@@ -1030,6 +1032,20 @@ class LiveAgentVerifier:
         )
         verdict_data = _extract_verdict_payload(output)
         if not verdict_data:
+            if _profile_computer_use_mode(self.profile) == COMPUTER_USE_DAYTONA and (
+                daytona_guard_error := _daytona_guard_error(result)
+            ):
+                return RuntimeVerdict(
+                    finding_id=finding.id,
+                    title=finding.title,
+                    plugin=self.name,
+                    status=RUNTIME_BLOCKED,
+                    confidence="low",
+                    evidence=[daytona_guard_error],
+                    error=daytona_guard_error,
+                    artifacts={"transcript": str(finding_dir / "live-agent-transcript.jsonl")},
+                    plan=plan.to_dict(),
+                )
             return RuntimeVerdict(
                 finding_id=finding.id,
                 title=finding.title,
@@ -1306,6 +1322,12 @@ def _live_agent_tools(computer_use: str) -> list[str]:
     return ["read", "bash"]
 
 
+def _live_agent_message_guard(computer_use: str) -> Callable[[dict], str | None] | None:
+    if normalize_computer_use_mode(computer_use) != COMPUTER_USE_DAYTONA:
+        return None
+    return _daytona_message_guard
+
+
 def _localize_live_agent_paths(text: str, *, repo_path: Path, artifacts_path: Path) -> str:
     return text.replace("/work/repo", str(repo_path)).replace(
         "/work/artifacts", str(artifacts_path)
@@ -1324,6 +1346,11 @@ interact with the live software, and produce screenshot-backed evidence.
 Superagent has already installed the `cu-*` computer-use primitives in this Daytona sandbox. Use those
 commands directly from bash; do not create wrappers, call a Daytona API yourself, or start a nested
 desktop.
+
+Do not kill, restart, replace, or repair Daytona computer-use infrastructure. In particular, do not
+kill `/usr/local/lib/daytona-computer-use`, `/usr/local/bin/daytona`, or PID 1, and do not run
+`/usr/local/bin/daytona`. If a `cu-*` command returns `connection is shut down`, stop computer-use
+attempts and mark runtime verification blocked due to Daytona computer-use infrastructure failure.
 
 Required workflow:
 
@@ -1372,6 +1399,77 @@ def _daytona_computer_use_policy(result) -> list[str]:
             if _bash_command_uses_daytona(str(command)):
                 return []
     return ["no cu-* computer-use command was run"]
+
+
+def _daytona_message_guard(msg: dict) -> str | None:
+    role = msg.get("role")
+    if role == "assistant":
+        for block in msg.get("content", []) or []:
+            if not isinstance(block, dict) or block.get("type") != "toolCall":
+                continue
+            if block.get("name") != "bash":
+                continue
+            args = block.get("arguments")
+            command = args.get("command") if isinstance(args, dict) else ""
+            if reason := _blocked_daytona_bash_command_reason(str(command)):
+                return f"Daytona computer-use guard blocked bash command: {reason}"
+    if role == "toolResult" and _message_contains_text(msg, "connection is shut down"):
+        return (
+            "Daytona computer-use infrastructure unavailable: cu-* returned "
+            "`connection is shut down`"
+        )
+    return None
+
+
+def _blocked_daytona_bash_command_reason(command: str) -> str | None:
+    normalized = _normalize_daytona_command_text(command)
+    if "/usr/local/bin/daytona" in normalized:
+        return "attempted to run or inspect /usr/local/bin/daytona"
+    if "/usr/local/lib/daytona-computer-use" in normalized:
+        return "attempted to run or inspect /usr/local/lib/daytona-computer-use"
+    if re.search(r"(?:^|[\s;&|()])(?:sudo\s+)?(?:/usr/bin/|/bin/)?kill\b", normalized):
+        if re.search(r"\bdaytona(?:-computer-use)?\b", normalized):
+            return "attempted to kill Daytona computer-use processes"
+        if re.search(
+            r"(?:^|[\s;&|])(?:sudo\s+)?(?:/usr/bin/|/bin/)?kill\b[^\n;&|]*\b1\b", normalized
+        ):
+            return "attempted to kill PID 1"
+    if re.search(
+        r"(?:^|[\s;&|()])(?:sudo\s+)?(?:/usr/bin/|/bin/)?(?:pkill|killall)\b", normalized
+    ) and re.search(r"\bdaytona(?:-computer-use)?\b", normalized):
+        return "attempted to kill Daytona computer-use processes"
+    return None
+
+
+def _normalize_daytona_command_text(command: str) -> str:
+    for dash in ("\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2212"):
+        command = command.replace(dash, "-")
+    return command.lower()
+
+
+def _message_contains_text(msg: dict, needle: str) -> bool:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return needle.lower() in content.lower()
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            text = block.get("text")
+            if isinstance(text, str) and needle.lower() in text.lower():
+                return True
+    return False
+
+
+def _daytona_guard_error(result) -> str | None:
+    error = getattr(result, "error", None)
+    if not isinstance(error, str):
+        return None
+    if error.startswith("Daytona computer-use guard blocked"):
+        return error
+    if error.startswith("Daytona computer-use infrastructure unavailable"):
+        return error
+    return None
 
 
 def _bash_command_uses_daytona(command: str) -> bool:
@@ -1464,6 +1562,9 @@ Daytona Computer Use:
   `cu-*` primitives in PATH for this live agent.
 - Do not create `cu-*` wrappers, call Daytona APIs directly, start Xvfb, start XFCE, start x11vnc,
   start noVNC, or create a nested Daytona sandbox yourself.
+- Do not kill `/usr/local/lib/daytona-computer-use`, `/usr/local/bin/daytona`, or PID 1. Do not run
+  `/usr/local/bin/daytona`, and do not restart Xvfb, x11vnc, noVNC, xfce, Daytona services, or
+  Daytona Computer Use.
 - Use the Superagent-provided bash commands to control the existing desktop:
   `cu-info`, `cu-status`, `cu-display`, `cu-windows`, `cu-position`, `cu-screenshot`,
   `cu-screenshot-region`, `cu-screenshot-compressed`, `cu-click`, `cu-right-click`,
@@ -1479,6 +1580,8 @@ Daytona Computer Use:
   `cu-a11y-tree`, DOM output, terminal output, logs, or other textual UI evidence.
 - Include the `cu-*` commands you ran and their artifact paths in the final runtime verdict evidence.
 - Treat coordinates as screenshot/API-space coordinates when display scaling is reported.
+- If any `cu-*` command returns `connection is shut down`, stop using computer-use commands and emit a
+  blocked verdict with evidence that Daytona computer-use infrastructure is unavailable.
 - If UI actions do not affect the expected screen, check `DISPLAY`, run `cu-info`, and use
   diagnostics such as `xdpyinfo` before trying more actions.
 """
