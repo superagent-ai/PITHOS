@@ -1521,7 +1521,7 @@ def _daytona_message_guard(msg: dict) -> str | None:
 
 def _blocked_daytona_bash_command_reason(command: str) -> str | None:
     normalized = _normalize_daytona_command_text(command)
-    if re.search(r"\b(?:vncdo|vncdotool|x11vnc|xvfb|xfce4?|novnc|xdotool|xwininfo|xprop|wmctrl)\b", normalized):
+    if re.search(r"\b(?:vncdo|vncdotool|x11vnc|xvfb|xfce4?|novnc|xdotool|xwininfo|xprop|wmctrl|xdpyinfo|xterm|gnome-terminal|konsole|tilix)\b", normalized):
         return "attempted to access Daytona desktop infrastructure outside cu-* commands"
     if re.search(r"/dev/tcp/(?:127\.0\.0\.1|localhost)/(?:5900|5901|6080|22221|2280)\b", normalized):
         return "attempted to probe Daytona desktop or computer-use ports directly"
