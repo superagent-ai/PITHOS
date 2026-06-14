@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shlex
 import shutil
 import time
 import urllib.request
@@ -945,6 +946,35 @@ class LiveAgentVerifier:
             assert app.root is not None
             transcript = finding_dir / "live-agent-transcript.jsonl"
             if app.backend == "local":
+                local_env = _local_pi_env(
+                    app,
+                    agent_cfg,
+                    computer_use=computer_use_mode,
+                    provider=provider,
+                    model=model,
+                )
+                if computer_use_mode == COMPUTER_USE_DAYTONA:
+                    healthcheck_error = _daytona_computer_use_healthcheck(
+                        app,
+                        finding_dir,
+                        local_env,
+                    )
+                    if healthcheck_error:
+                        return RuntimeVerdict(
+                            finding_id=finding.id,
+                            title=finding.title,
+                            plugin=self.name,
+                            status=RUNTIME_BLOCKED,
+                            confidence="low",
+                            evidence=healthcheck_error,
+                            error="computer_use_infra_unhealthy",
+                            artifacts={
+                                "computer_use_healthcheck": str(
+                                    finding_dir / "computer-use-healthcheck"
+                                )
+                            },
+                            plan=plan.to_dict(),
+                        )
                 result = asyncio.run(
                     run_agent_process(
                         _localize_live_agent_paths(
@@ -957,13 +987,7 @@ class LiveAgentVerifier:
                         model=model,
                         session_dir=str(app.root / ".pi-sessions"),
                         cwd=str(app.root),
-                        env=_local_pi_env(
-                            app,
-                            agent_cfg,
-                            computer_use=computer_use_mode,
-                            provider=provider,
-                            model=model,
-                        ),
+                        env=local_env,
                         transcript_path=str(transcript),
                         progress_prefix=f"[verify {finding.id}]",
                         tools=_live_agent_tools(computer_use_mode),
@@ -1308,6 +1332,80 @@ def _strip_daytona_sandbox_credentials(env: dict[str, str]) -> None:
         upper = key.upper()
         if "DAYTONA" in upper or upper.startswith("SUPERAGENT"):
             env.pop(key, None)
+
+
+def _daytona_computer_use_healthcheck(
+    app: EphemeralAppSandbox,
+    finding_dir: Path,
+    env: dict[str, str],
+) -> list[str] | None:
+    health_dir = finding_dir / "computer-use-healthcheck"
+    health_dir.mkdir(parents=True, exist_ok=True)
+    q = shlex.quote(str(health_dir))
+    command = f"""set -e
+for cmd in cu-info cu-status cu-display cu-windows cu-a11y-tree cu-screenshot cu-process-status; do
+  command -v "$cmd" >/dev/null || {{ echo "missing $cmd" >&2; exit 127; }}
+done
+cu-info > {q}/cu-info.json
+cu-status > {q}/cu-status.json
+cu-display > {q}/cu-display.json
+cu-windows > {q}/cu-windows.json
+cu-process-status xvfb > {q}/process-xvfb.json
+cu-process-status xfce > {q}/process-xfce.json
+cu-process-status x11vnc > {q}/process-x11vnc.json
+cu-process-status novnc > {q}/process-novnc.json
+python3 - <<'PY'
+import json
+import pathlib
+import sys
+
+root = pathlib.Path({str(health_dir)!r})
+processes = ("xvfb", "xfce", "x11vnc", "novnc")
+
+
+def is_running(value):
+    if isinstance(value, list):
+        return any(is_running(item) for item in value)
+    if not isinstance(value, dict):
+        return False
+    if any(value.get(key) is True for key in ("running", "ready", "started", "healthy")):
+        return True
+    status = str(value.get("status") or value.get("state") or value.get("phase") or "").lower()
+    if status in {"running", "ready", "started", "healthy", "up"}:
+        return True
+    return any(is_running(item) for item in value.values() if isinstance(item, (dict, list)))
+
+
+unhealthy = []
+for process in processes:
+    data = json.loads((root / f"process-{{process}}.json").read_text(encoding="utf-8"))
+    if not is_running(data):
+        unhealthy.append(f"{{process}}: {{json.dumps(data, sort_keys=True)[:500]}}")
+
+if unhealthy:
+    print("Computer Use process healthcheck failed:", file=sys.stderr)
+    print("\\n".join(unhealthy), file=sys.stderr)
+    sys.exit(1)
+PY
+cu-a11y-tree --scope focused --max-depth 1 > {q}/a11y-tree.json
+cu-screenshot {q}/screenshot.png --show-cursor > {q}/screenshot.json
+test -s {q}/screenshot.png
+"""
+    result = app.run(command, timeout=60, extra_env=env)
+    write_runtime_json(health_dir / "result.json", result.to_dict())
+    if result.returncode == 0:
+        return None
+    output = "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
+    evidence = [
+        "Daytona Computer Use healthcheck failed before launching the live verification agent.",
+        "The live agent was not started because Computer Use is owned by the outer orchestrator.",
+        f"Healthcheck artifacts: {health_dir}",
+    ]
+    if output:
+        evidence.append(output[:2000])
+    else:
+        evidence.append(f"Healthcheck command exited with code {result.returncode}.")
+    return evidence
 
 
 def _profile_computer_use_mode(profile: AppRuntimeProfile) -> str:
