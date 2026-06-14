@@ -759,6 +759,12 @@ environment:
             "kill -9 $(pgrep daytona-computer-use)",
             "/usr/local/bin/daytona status",
             "/usr/local/lib/daytona-computer-use --help",
+            "vncdo -s 127.0.0.1::5901 capture screen.png",
+            "vncdotool -s 127.0.0.1::5901 capture screen.png",
+            "timeout 2 bash -c 'echo > /dev/tcp/127.0.0.1/5901'",
+            "nc -zv 127.0.0.1 5901",
+            "telnet localhost 5901",
+            "curl -v telnet://127.0.0.1:5901",
         ):
             reason = guard(
                 {

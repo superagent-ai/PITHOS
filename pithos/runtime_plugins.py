@@ -1521,6 +1521,12 @@ def _daytona_message_guard(msg: dict) -> str | None:
 
 def _blocked_daytona_bash_command_reason(command: str) -> str | None:
     normalized = _normalize_daytona_command_text(command)
+    if re.search(r"\b(?:vncdo|vncdotool|x11vnc|xvfb|xfce4?|novnc)\b", normalized):
+        return "attempted to access Daytona desktop infrastructure outside cu-* commands"
+    if re.search(r"/dev/tcp/(?:127\.0\.0\.1|localhost)/(?:5900|5901|6080|22221|2280)\b", normalized):
+        return "attempted to probe Daytona desktop or computer-use ports directly"
+    if re.search(r"\b(?:nc|netcat|telnet|curl)\b[^\n;&|]*(?:127\.0\.0\.1|localhost)[^\n;&|]*(?:5900|5901|6080|22221|2280)\b", normalized):
+        return "attempted to probe Daytona desktop or computer-use ports directly"
     if "/usr/local/bin/daytona" in normalized:
         return "attempted to run or inspect /usr/local/bin/daytona"
     if "/usr/local/lib/daytona-computer-use" in normalized:
