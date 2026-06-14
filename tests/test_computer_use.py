@@ -1,41 +1,71 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-"""Coverage for Daytona Computer Use command shim generation."""
-
-import subprocess
+"""Coverage for Daytona Computer Use configuration helpers."""
 
 from pithos.computer_use import (
-    COMPUTER_USE_ENV,
+    COMPUTER_USE_DAYTONA,
+    COMPUTER_USE_NONE,
+    COMPUTER_USE_MODES,
     DAYTONA_COMMANDS,
-    computer_use_agent_env,
-    install_computer_use_commands,
+    normalize_computer_use_mode,
 )
 
 
-def test_daytona_agent_env_does_not_forward_creation_credentials(monkeypatch):
-    monkeypatch.setenv("DAYTONA_API_KEY", "secret")
-    monkeypatch.setenv("DAYTONA_JWT_TOKEN", "secret")
-    monkeypatch.setenv("PITHOS_DAYTONA_TOOLBOX_TOKEN", "secret")
-
-    env = computer_use_agent_env("daytona")
-
-    assert env == {COMPUTER_USE_ENV: "daytona"}
+def test_normalize_computer_use_mode_defaults_to_none():
+    assert normalize_computer_use_mode(None) == COMPUTER_USE_NONE
+    assert normalize_computer_use_mode("") == COMPUTER_USE_NONE
 
 
-def test_daytona_command_shims_include_expanded_surface(tmp_path):
-    bin_dir = install_computer_use_commands("daytona", tmp_path / "bin")
-
-    assert bin_dir is not None
-    for command in DAYTONA_COMMANDS:
-        assert (bin_dir / command).is_file()
+def test_normalize_computer_use_mode_accepts_daytona_case_insensitive():
+    assert normalize_computer_use_mode(" Daytona ") == COMPUTER_USE_DAYTONA
 
 
-def test_daytona_driver_parses_expanded_subcommands(tmp_path):
-    bin_dir = install_computer_use_commands("daytona", tmp_path / "bin")
-    assert bin_dir is not None
-    driver = bin_dir / "cu-daytona"
+def test_normalize_computer_use_mode_rejects_unknown_mode():
+    try:
+        normalize_computer_use_mode("vnc")
+    except ValueError as exc:
+        assert "invalid computer-use mode" in str(exc)
+        assert ", ".join(COMPUTER_USE_MODES) in str(exc)
+    else:
+        raise AssertionError("expected ValueError")
 
-    for command in (
+
+def test_daytona_command_contract_includes_superagent_primitives():
+    assert set(DAYTONA_COMMANDS) >= {
+        "cu-info",
+        "cu-status",
+        "cu-process-status",
+        "cu-process-logs",
+        "cu-process-errors",
+        "cu-display",
+        "cu-windows",
+        "cu-position",
+        "cu-screenshot",
+        "cu-screenshot-region",
+        "cu-screenshot-compressed",
+        "cu-screenshot-region-compressed",
+        "cu-click",
+        "cu-right-click",
+        "cu-double-click",
+        "cu-move",
+        "cu-type",
+        "cu-key",
+        "cu-hotkey",
+        "cu-scroll",
+        "cu-drag",
+        "cu-a11y-tree",
+        "cu-a11y-find",
+        "cu-a11y-focus",
+        "cu-a11y-invoke",
+        "cu-a11y-value",
+        "cu-recording-start",
+        "cu-recording-stop",
+        "cu-recording-list",
+        "cu-recording-get",
+        "cu-recording-delete",
+        "cu-api",
+    }
+    assert not {
         "info",
         "status",
         "process-status",
@@ -68,11 +98,4 @@ def test_daytona_driver_parses_expanded_subcommands(tmp_path):
         "recording-get",
         "recording-delete",
         "api",
-    ):
-        result = subprocess.run(
-            [str(driver), command, "--help"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        assert result.returncode == 0
+    } & set(DAYTONA_COMMANDS)

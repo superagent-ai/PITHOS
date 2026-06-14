@@ -62,8 +62,9 @@ uv run pre-commit install
 - Preserve static sandbox-mode semantics: Docker mode mounts the target read-only; local mode trusts
   an outer disposable environment and runs against a copied workspace.
 - For `--computer-use daytona`, assume Superagent already started Daytona Computer Use in the
-  outer sandbox. PITHOS should create/use local `cu-*` command shims only; do not start Xvfb,
-  XFCE, x11vnc, noVNC, or a nested Daytona sandbox.
+  outer sandbox and installed the `cu-*` primitives. PITHOS should instruct agents to use those
+  commands, not create local wrappers; do not start Xvfb, XFCE, x11vnc, noVNC, or a nested
+  Daytona sandbox.
 - Treat `--computer-use daytona` as an enforced runtime-verification contract, not just an
   optional prompt hint. See "Daytona Computer Use Enforcement" below before changing runtime
   verifier routing, preflight, prompts, or verdict handling.
@@ -117,11 +118,11 @@ Useful flags:
 - `--sandbox-mode docker|local` selects static agent isolation. Use `local` only in a disposable
   outer sandbox such as Daytona, ephemeral CI, or a throwaway VM.
 - `--execute-app` enables opt-in live verification in a disposable runtime workspace.
-- `--computer-use daytona` exposes Daytona Toolbox-backed `cu-*` commands to live Pi agents,
+- `--computer-use daytona` requires Superagent-provided `cu-*` commands for live Pi agents,
   including display/window inspection, screenshots, click aliases, mouse movement/button control,
-  keyboard input/hotkeys, scrolling, dragging, and raw API calls.
-  PITHOS calls the already-running sandbox Computer Use API on `127.0.0.1:2280`;
-  do not require a client-provided Daytona Toolbox URL.
+  keyboard input/hotkeys, scrolling, dragging, accessibility-tree inspection, recordings, and raw
+  computer-use calls. PITHOS does not create these commands or require a client-provided Daytona
+  Toolbox URL.
 - `--runtime-profile <path>` points at an explicit `.pithos/runtime.yaml` profile.
 - `--finding-id <id>` limits verification to one or more findings.
 - `--results-dir <dir>` changes artifact output location.
@@ -130,39 +131,38 @@ Useful flags:
 ## Daytona Computer Use Enforcement
 
 Use `--computer-use daytona` only for live runtime verification inside a Superagent-provided Daytona
-outer sandbox where `sandbox.computerUse.start()` has already started the local Computer Use daemon.
-PITHOS must call that daemon through local `cu-*` shims backed by `http://127.0.0.1:2280`; do not
-require `PITHOS_DAYTONA_TOOLBOX_URL`, do not require a client-provided Toolbox URL, and do not start
-Xvfb, XFCE, x11vnc, noVNC, or a nested Daytona sandbox.
+outer sandbox where Superagent has already started Computer Use and installed the `cu-*` primitives.
+PITHOS must not create `cu-*` shims, require `PITHOS_DAYTONA_TOOLBOX_URL`, require a client-provided
+Toolbox URL, or start Xvfb, XFCE, x11vnc, noVNC, or a nested Daytona sandbox.
 
 When Daytona computer use is requested, enforce all of the following behavior:
 
 - Require live verification: `--execute-app` must be active for `--computer-use daytona` to matter.
 - Require local runtime execution: `--sandbox-mode local` or `environment.sandbox: local` must be used
-  so `127.0.0.1:2280` resolves to the outer Superagent sandbox daemon. Treat Docker runtime execution
-  as a preflight issue for Daytona computer use, not as a soft warning.
+  so live agents run in the outer Superagent sandbox where the commands are installed. Treat Docker
+  runtime execution as a preflight issue for Daytona computer use, not as a soft warning.
 - Strip Daytona and Superagent sandbox-creation credentials from the live-agent environment
-  (`DAYTONA_*`, `PITHOS_DAYTONA_*`, and `SUPERAGENT*`). The agent should only receive local
-  `127.0.0.1:2280` computer-use access, never credentials that can create more sandboxes.
-- Install the full `cu-*` shim set before starting the live verification agent, and prepend the shim
-  directory to the agent `PATH`.
-- Run or require a smoke check (`cu-info` or direct `GET /computeruse/display/info`) before relying on
-  Daytona Computer Use. If the daemon is unreachable, mark runtime verification blocked with a clear
-  setup error instead of silently falling back to non-UI verification.
+  (`DAYTONA_*`, `PITHOS_DAYTONA_*`, and `SUPERAGENT*`). The agent should receive the installed
+  local computer-use primitives, never credentials that can create more sandboxes.
+- Run or require a smoke check (`cu-info`) before relying on Daytona Computer Use. If the
+  Superagent-provided commands are unavailable, mark runtime verification blocked with a clear setup
+  error instead of silently falling back to non-UI verification.
 - Route findings that need browser, desktop, terminal UI, OAuth/device flow, or visual interaction
   through the live-agent path when Daytona computer use is requested. Deterministic source-oracle
   plugins may still run for purely static/source-verifiable findings, but they must not be presented as
   evidence that Daytona computer use was exercised.
 - The live-agent prompt may allow normal `read`/`bash` investigation, but it must require `cu-info`
   and `cu-screenshot` before UI actions, another screenshot after UI actions, and computer-use
-  evidence before accepting a verdict.
+  evidence before accepting a verdict. Multimodal Pi models such as Kimi K2.6 can inspect screenshot
+  artifacts directly; otherwise require textual UI evidence such as `cu-a11y-tree`, DOM output,
+  terminal logs, or app responses.
 - If a Daytona-enabled live-agent verdict does not include transcript or artifact evidence of at least
   one `cu-*` command, treat that verdict as blocked or inconclusive rather than confirmed or
   not-reproduced.
 
 When changing this flow, add or update focused tests in `tests/test_runtime_verifier.py` that prove
-Daytona mode reaches the live agent, exposes the shims, rejects non-local runtime execution, and fails
-closed when no computer-use evidence is produced.
+Daytona mode reaches the live agent, instructs it to use Superagent-provided primitives, rejects
+non-local runtime execution, and fails closed when no computer-use evidence is produced.
 
 Generate a runtime profile template for a target repo:
 

@@ -92,8 +92,9 @@ pithos run /path/to/repo \
   --runtime-profile /path/to/repo/.pithos/runtime.yaml
 ```
 
-When Superagent has already started Daytona Computer Use for the outer sandbox,
-PITHOS can expose local `cu-*` commands to the live Pi verification agent:
+When Superagent has already started Daytona Computer Use for the outer sandbox and
+installed its `cu-*` primitives, PITHOS can require the live Pi verification agent
+to use them:
 
 ```bash
 pithos run /path/to/repo \
@@ -102,11 +103,14 @@ pithos run /path/to/repo \
   --computer-use daytona
 ```
 
-PITHOS does not start Daytona, Xvfb, XFCE, x11vnc, or noVNC. It creates
-per-run `cu-*` shims for display/window inspection, screenshots, mouse clicks
-and movement, keyboard input/hotkeys, scrolling, dragging, and raw Computer Use
-API calls. The shims call the already-running sandbox Computer Use API on
-`127.0.0.1:2280`.
+PITHOS does not start Daytona, Xvfb, XFCE, x11vnc, or noVNC, and it does not
+create `cu-*` wrappers. Superagent provides the installed commands for
+display/window inspection, screenshots, mouse clicks and movement, keyboard
+input/hotkeys, scrolling, dragging, accessibility-tree inspection, recordings,
+and raw computer-use calls. Multimodal Pi models such as Kimi K2.6 can inspect
+saved screenshot artifacts directly; agents should fall back to textual UI
+evidence such as `cu-a11y-tree`, DOM output, terminal logs, and app responses
+when image inspection is unavailable or ambiguous.
 
 If setup is incomplete, PITHOS writes `verify/RUNTIME-SETUP.md` with the missing
 env vars, personas, mocks, or profile fields. Live verification does not load

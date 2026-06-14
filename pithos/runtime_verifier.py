@@ -17,7 +17,6 @@ from .computer_use import (
     COMPUTER_USE_DAYTONA,
     COMPUTER_USE_NONE,
     DAYTONA_COMMANDS,
-    DAYTONA_LOCAL_API_URL,
     normalize_computer_use_mode,
 )
 from .events import NULL_EVENT_SINK, EventSinkLike, artifact_data
@@ -556,7 +555,7 @@ def _environment_preflight(
         if backend != "local":
             issues.append(
                 "Daytona computer use controls the outer Superagent desktop; use "
-                "--sandbox-mode local so live agents can run the generated cu-* commands "
+                "--sandbox-mode local so live agents can run Superagent-provided cu-* commands "
                 "in that environment"
             )
     if execute_app and profile.inferred and not allow_inferred_runtime:
@@ -607,7 +606,6 @@ def _environment_preflight(
         "sandbox_backend": backend,
         "computer_use": computer_use_mode,
         "computer_use_daytona": {
-            "local_api_url": DAYTONA_LOCAL_API_URL,
             "commands": list(DAYTONA_COMMANDS) if computer_use_mode == COMPUTER_USE_DAYTONA else [],
         },
         "terminals": profile.terminals,

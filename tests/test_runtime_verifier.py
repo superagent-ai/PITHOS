@@ -4,12 +4,11 @@
 
 from io import StringIO
 import json
-from pathlib import Path
 import sys
 from types import SimpleNamespace
 
 from pithos import runtime_plugins
-from pithos.computer_use import DAYTONA_LOCAL_API_URL
+from pithos.computer_use import VERIFIER_MODEL_ENV, VERIFIER_PROVIDER_ENV
 from pithos.events import EventSink
 from pithos.env_discovery import env_hint_report_from_agent_audit
 from pithos.runtime_artifacts import RuntimeFinding
@@ -279,7 +278,6 @@ def test_runtime_preflight_records_daytona_computer_use(tmp_path):
 
     assert result.preflight["computer_use"] == "daytona"
     assert result.preflight["ready"] is True
-    assert result.preflight["computer_use_daytona"]["local_api_url"] == DAYTONA_LOCAL_API_URL
     assert "cu-screenshot" in result.preflight["computer_use_daytona"]["commands"]
     assert "cu-right-click" in result.preflight["computer_use_daytona"]["commands"]
     assert "cu-api" in result.preflight["computer_use_daytona"]["commands"]
@@ -721,36 +719,31 @@ environment:
     async def fake_run_agent_process(prompt, **kwargs):
         assert kwargs["tools"] == ["read", "bash"]
         assert "Mandatory Daytona Desktop Verification" in prompt
+        assert "Superagent has already installed the `cu-*`" in prompt
         assert "Open and use desktop-visible tools for verification" in prompt
         assert "open a browser to the local URL" in prompt
         assert "visible terminal" in prompt
+        assert "Kimi K2.6" in prompt
+        assert "cu-a11y-tree" in prompt
         assert "Daytona Computer Use" in kwargs["system_prompt"]
+        assert "Superagent Daytona sandbox" in kwargs["system_prompt"]
+        assert "installed the" in kwargs["system_prompt"]
         assert "verified through visible desktop interaction" in kwargs["system_prompt"]
         assert "Cursor agent verifying a feature" in kwargs["system_prompt"]
         assert "cu-right-click" in kwargs["system_prompt"]
         assert "cu-api" in kwargs["system_prompt"]
         assert "cu-screenshot" in kwargs["system_prompt"]
-        assert "Do not start Xvfb" in kwargs["system_prompt"]
+        assert "Do not create `cu-*` wrappers" in kwargs["system_prompt"]
+        assert "Kimi K2.6" in kwargs["system_prompt"]
+        assert "cu-a11y-tree" in kwargs["system_prompt"]
         assert kwargs["env"]["PITHOS_COMPUTER_USE"] == "daytona"
+        assert kwargs["env"][VERIFIER_PROVIDER_ENV] == "anthropic"
+        assert kwargs["env"][VERIFIER_MODEL_ENV] == "claude-sonnet-4-5"
         assert "PITHOS_DAYTONA_TOOLBOX_TOKEN" not in kwargs["env"]
         assert "DAYTONA_API_KEY" not in kwargs["env"]
         assert "DAYTONA_JWT_TOKEN" not in kwargs["env"]
         assert "SUPERAGENT_API_KEY" not in kwargs["env"]
-        command_dir = kwargs["env"]["PATH"].split(":", 1)[0]
-        assert (Path(command_dir) / "cu-click").exists()
-        assert (Path(command_dir) / "cu-right-click").exists()
-        assert (Path(command_dir) / "cu-double-click").exists()
-        assert (Path(command_dir) / "cu-move").exists()
-        assert (Path(command_dir) / "cu-position").exists()
-        assert (Path(command_dir) / "cu-screenshot-region").exists()
-        assert (Path(command_dir) / "cu-screenshot-compressed").exists()
-        assert (Path(command_dir) / "cu-a11y-tree").exists()
-        assert (Path(command_dir) / "cu-recording-start").exists()
-        assert (Path(command_dir) / "cu-hotkey").exists()
-        assert (Path(command_dir) / "cu-display").exists()
-        assert (Path(command_dir) / "cu-windows").exists()
-        assert (Path(command_dir) / "cu-api").exists()
-        assert (Path(command_dir) / "cu-daytona").exists()
+        assert "computer-use-bin" not in kwargs["env"].get("PATH", "")
         payload = json.dumps(
             {
                 "status": "not_reproduced",

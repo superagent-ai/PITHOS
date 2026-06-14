@@ -147,8 +147,9 @@ export PITHOS_FIRECRAWL_PI_PACKAGE=git:github.com/firecrawl/pi-firecrawl
 ## Daytona Computer Use
 
 `--computer-use daytona` is for Superagent runs where the outer Daytona sandbox
-has already started Computer Use with `sandbox.computerUse.start()`. PITHOS does
-not create a nested Daytona sandbox or start Xvfb, XFCE, x11vnc, or noVNC.
+has already started Computer Use and Superagent has installed the `cu-*`
+primitives in the sandbox. PITHOS does not create a nested Daytona sandbox,
+create `cu-*` wrappers, or start Xvfb, XFCE, x11vnc, or noVNC.
 
 Run live verification in the outer disposable sandbox:
 
@@ -159,12 +160,14 @@ pithos run /path/to/repo \
   --computer-use daytona
 ```
 
-PITHOS creates per-run `cu-*` commands and prepends them to the live agent's
-`PATH`. These include display/window inspection, screenshots, click aliases,
-mouse movement/button control, keyboard input/hotkeys, scrolling, dragging, and
-`cu-api` for raw Computer Use API calls. The commands call the already-running
-sandbox Computer Use API on `127.0.0.1:2280`. The live-agent prompt tells Pi to
-use normal investigation tools as needed, but always verify through `cu-*`
-computer-use evidence before accepting a runtime verdict. PITHOS strips
+Superagent-provided commands include display/window inspection, screenshots,
+click aliases, mouse movement/button control, keyboard input/hotkeys, scrolling,
+dragging, accessibility-tree inspection, recordings, and `cu-api` for raw
+computer-use calls. The live-agent prompt tells Pi to use normal investigation
+tools as needed, but always verify through `cu-*` computer-use evidence before
+accepting a runtime verdict. Multimodal Pi models such as Kimi K2.6 can inspect
+saved screenshot artifacts directly; when image inspection is unavailable or
+ambiguous, agents should corroborate with textual UI evidence such as
+`cu-a11y-tree`, DOM output, terminal logs, and app responses. PITHOS strips
 Daytona/Superagent sandbox-creation credentials from the live-agent environment
-so the agent can control only the existing local computer-use daemon.
+so the agent can use only the existing Superagent-provided primitives.

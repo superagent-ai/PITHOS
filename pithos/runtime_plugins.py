@@ -22,10 +22,11 @@ from . import agent_image, docker_ops, sandbox as agent_sandbox
 from .agent import parse_xml_tag, run_agent, run_agent_process
 from .computer_use import (
     COMPUTER_USE_DAYTONA,
+    COMPUTER_USE_ENV,
     COMPUTER_USE_NONE,
     DAYTONA_COMMANDS,
-    computer_use_agent_env,
-    install_computer_use_commands,
+    VERIFIER_MODEL_ENV,
+    VERIFIER_PROVIDER_ENV,
     normalize_computer_use_mode,
 )
 from .events import NULL_EVENT_SINK
@@ -943,9 +944,6 @@ class LiveAgentVerifier:
             assert app.repo_copy is not None
             assert app.root is not None
             transcript = finding_dir / "live-agent-transcript.jsonl"
-            computer_use_bin = install_computer_use_commands(
-                computer_use_mode, app.root / "computer-use-bin"
-            )
             if app.backend == "local":
                 result = asyncio.run(
                     run_agent_process(
@@ -959,7 +957,13 @@ class LiveAgentVerifier:
                         model=model,
                         session_dir=str(app.root / ".pi-sessions"),
                         cwd=str(app.root),
-                        env=_local_pi_env(app, agent_cfg, computer_use_bin=computer_use_bin),
+                        env=_local_pi_env(
+                            app,
+                            agent_cfg,
+                            computer_use=computer_use_mode,
+                            provider=provider,
+                            model=model,
+                        ),
                         transcript_path=str(transcript),
                         progress_prefix=f"[verify {finding.id}]",
                         tools=_live_agent_tools(computer_use_mode),
@@ -980,13 +984,6 @@ class LiveAgentVerifier:
                 (str(finding_dir), "/work/artifacts", "rw"),
             ]
             container_env = {**agent_sandbox.container_env({}), **app.verification_env()}
-            if computer_use_bin:
-                mounts.append((str(computer_use_bin), "/work/computer-use-bin", "ro"))
-                container_env.update(computer_use_agent_env(computer_use_mode))
-                container_env["PATH"] = (
-                    "/work/computer-use-bin:/usr/local/sbin:/usr/local/bin:"
-                    "/usr/sbin:/usr/bin:/sbin:/bin"
-                )
             container_name = f"pithos-live-{finding.id.lower()}-{int(time.time())}"
             network = self.profile.environment.get("network")
             if not isinstance(network, str):
@@ -1264,16 +1261,19 @@ def _local_pi_env(
     app: EphemeralAppSandbox,
     agent_cfg: dict[str, object],
     *,
-    computer_use_bin: Path | None = None,
+    computer_use: str = COMPUTER_USE_NONE,
+    provider: str = "",
+    model: str = "",
 ) -> dict[str, str]:
     env = app.env()
     env["PI_OFFLINE"] = "1"
     env["PI_SKIP_VERSION_CHECK"] = "1"
     env["PI_TELEMETRY"] = "0"
-    if computer_use_bin:
-        env.update(computer_use_agent_env(COMPUTER_USE_DAYTONA))
-        env["PATH"] = f"{computer_use_bin}:{env.get('PATH', '')}"
+    if normalize_computer_use_mode(computer_use) == COMPUTER_USE_DAYTONA:
         _strip_daytona_sandbox_credentials(env)
+        env[COMPUTER_USE_ENV] = COMPUTER_USE_DAYTONA
+        env[VERIFIER_PROVIDER_ENV] = provider
+        env[VERIFIER_MODEL_ENV] = model
     if agent_cfg.get("pi_config_dir"):
         assert app.root is not None
         pi_config_dir = Path(str(agent_cfg["pi_config_dir"]))
@@ -1321,6 +1321,10 @@ def _live_agent_daytona_prompt(profile: AppRuntimeProfile) -> str:
 Verify this finding the way a Cursor agent verifies a feature: use the computer, open visible tools,
 interact with the live software, and produce screenshot-backed evidence.
 
+Superagent has already installed the `cu-*` computer-use primitives in this Daytona sandbox. Use those
+commands directly from bash; do not create wrappers, call a Daytona API yourself, or start a nested
+desktop.
+
 Required workflow:
 
 1. Start with computer visibility:
@@ -1338,7 +1342,12 @@ cu-info && cu-screenshot /work/artifacts/agent-initial-screenshot.png --show-cur
      and capture screenshots of the terminal evidence.
    - Use `cu-click`, `cu-right-click`, `cu-double-click`, `cu-type`, `cu-key`, `cu-hotkey`,
      `cu-scroll`, `cu-drag`, `cu-position`, `cu-windows`, `cu-a11y-*`, and screenshots as needed.
-4. The final verdict must cite the `cu-*` commands, screenshots, and visible desktop observations that
+4. Inspect screenshot image artifacts directly when the configured Pi model supports image inputs
+   (for example Kimi K2.6). If image inspection is unavailable or ambiguous, fall back to textual
+   evidence from `cu-a11y-tree`, browser/DOM output, terminal logs, and app responses instead of
+   claiming that screenshots cannot be used.
+5. The final verdict must cite the `cu-*` commands, screenshots, image/text observations, and visible
+   desktop observations that
    confirm, disprove, or block the finding. A verdict based only on `read`, `grep`, package install,
    build, test, or a reproduction script is invalid for Daytona computer-use verification.
 
@@ -1451,9 +1460,11 @@ Hard requirements:
         prompt
         + """
 Daytona Computer Use:
-- The outer Superagent Daytona sandbox has already started Daytona Computer Use.
-- Do not start Xvfb, XFCE, x11vnc, noVNC, or a nested Daytona sandbox yourself.
-- Use bash-accessible local commands to control the existing desktop:
+- The outer Superagent Daytona sandbox has already started Daytona Computer Use and installed the
+  `cu-*` primitives in PATH for this live agent.
+- Do not create `cu-*` wrappers, call Daytona APIs directly, start Xvfb, start XFCE, start x11vnc,
+  start noVNC, or create a nested Daytona sandbox yourself.
+- Use the Superagent-provided bash commands to control the existing desktop:
   `cu-info`, `cu-status`, `cu-display`, `cu-windows`, `cu-position`, `cu-screenshot`,
   `cu-screenshot-region`, `cu-screenshot-compressed`, `cu-click`, `cu-right-click`,
   `cu-double-click`, `cu-move`, `cu-type`, `cu-key`, `cu-hotkey`, `cu-scroll`, `cu-drag`,
@@ -1463,8 +1474,9 @@ Daytona Computer Use:
   accessibility tree evidence, or other `cu-*` observations.
 - Your first computer-use bash actions should run `cu-info` and `cu-screenshot`.
 - Open/use browser or terminal windows as needed, like a Cursor agent verifying a feature in its VM.
-- Take another screenshot after desktop/UI actions, and use the image evidence to decide whether the
-  action affected the expected screen.
+- Take another screenshot after desktop/UI actions. If your configured Pi model supports image inputs
+  such as Kimi K2.6, inspect the screenshot image directly; otherwise corroborate the screenshot with
+  `cu-a11y-tree`, DOM output, terminal output, logs, or other textual UI evidence.
 - Include the `cu-*` commands you ran and their artifact paths in the final runtime verdict evidence.
 - Treat coordinates as screenshot/API-space coordinates when display scaling is reported.
 - If UI actions do not affect the expected screen, check `DISPLAY`, run `cu-info`, and use
