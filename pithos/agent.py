@@ -272,8 +272,8 @@ class AgentResult:
 DEFAULT_TOOLS = ["read", "write", "edit", "bash"]
 
 # pi resources we deliberately do NOT load by default — the agent gets exactly
-# the system prompt, tools, and target source we hand it. Extensions are enabled
-# only when the caller needs them, such as Firecrawl web search.
+# the system prompt, tools, and target source we hand it. Extensions stay enabled
+# so sandbox-provided MCP servers can be discovered.
 HERMETIC_FLAGS = [
     "--no-context-files",
     "--no-skills",
@@ -302,7 +302,7 @@ async def run_agent_process(
     progress_prefix: str | None = None,
     tools: list[str] | None = None,
     system_prompt: str | None = None,
-    enable_extensions: bool = False,
+    enable_extensions: bool = True,
     skill_paths: Sequence[str] | None = None,
     message_guard: MessageGuard | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
@@ -537,7 +537,7 @@ async def run_agent(
     progress_prefix: str | None = None,
     tools: list[str] | None = None,
     system_prompt: str | None = None,
-    enable_extensions: bool = False,
+    enable_extensions: bool = True,
     skill_paths: Sequence[str] | None = None,
     message_guard: MessageGuard | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,

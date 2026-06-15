@@ -132,7 +132,7 @@ def test_local_backend_invokes_pi_without_docker(tmp_path, monkeypatch):
     assert calls["kwargs"]["provider"] == "openai"
     assert calls["kwargs"]["model"] == "gpt-5.5"
     assert calls["kwargs"]["tools"] == ["read"]
-    assert calls["kwargs"]["enable_extensions"] is False
+    assert calls["kwargs"]["enable_extensions"] is True
     assert calls["kwargs"]["env"]["OPENAI_API_KEY"] == "key"
     assert calls["kwargs"]["env"]["PI_OFFLINE"] == "1"
     assert calls["kwargs"]["event_sink"] is sink

@@ -69,7 +69,10 @@ def test_run_agent_process_emits_pi_and_tool_events(tmp_path, monkeypatch):
         {"type": "agent_end", "status": "ok"},
     ]
 
+    captured = {}
+
     async def fake_create_subprocess_exec(*args, **kwargs):
+        captured["args"] = args
         return FakeProcess(events)
 
     monkeypatch.setattr(agent.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
@@ -97,6 +100,9 @@ def test_run_agent_process_emits_pi_and_tool_events(tmp_path, monkeypatch):
     assert any(event["type"] == "agent_tool_call" for event in emitted)
     assert any(event["type"] == "agent_tool_result" for event in emitted)
     assert all(event["stage"] == "repo:scan" for event in emitted)
+    args = list(captured["args"])
+    assert "--no-extensions" not in args
+    assert "--no-skills" in args
 
 
 def test_run_agent_process_message_guard_blocks_session(tmp_path, monkeypatch):
