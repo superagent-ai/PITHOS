@@ -859,11 +859,6 @@ environment:
 
     monkeypatch.setattr(runtime_plugins, "run_agent_process", fake_run_agent_process)
     monkeypatch.setattr(
-        runtime_plugins,
-        "_daytona_computer_use_healthcheck",
-        lambda app, finding_dir, env: None,
-    )
-    monkeypatch.setattr(
         runtime_plugins.docker_ops,
         "run",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker was called")),
@@ -882,108 +877,6 @@ environment:
     assert result.status == "completed"
     assert result.verdicts[0].status == "not_reproduced"
     assert summary["environment"]["computer_use"] == "daytona"
-
-
-def test_daytona_computer_use_healthcheck_blocks_before_live_agent(tmp_path, monkeypatch):
-    repo = tmp_path / "app"
-    repo.mkdir()
-    profile = repo / ".pithos" / "runtime.yaml"
-    profile.parent.mkdir()
-    profile.write_text(
-        """
-verification:
-  execute_app: true
-environment:
-  sandbox: local
-""",
-        encoding="utf-8",
-    )
-    results = tmp_path / "results" / "app" / "run"
-    results.mkdir(parents=True)
-    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
-    (results / "VULN-FINDINGS.json").write_text(
-        json.dumps(
-            [
-                {
-                    "id": "F001",
-                    "title": "Generic live authorization bypass",
-                    "category": "authorization bypass",
-                    "files": ["src/server.ts"],
-                }
-            ]
-        )
-    )
-    (results / "TRIAGE.json").write_text(
-        json.dumps({"findings": [{"id": "F001", "title": "Generic live authorization bypass"}]})
-    )
-
-    async def fake_run_agent_process(*args, **kwargs):
-        raise AssertionError("live agent should not start when healthcheck fails")
-
-    monkeypatch.setattr(runtime_plugins, "run_agent_process", fake_run_agent_process)
-    monkeypatch.setattr(
-        runtime_plugins,
-        "_daytona_computer_use_healthcheck",
-        lambda app, finding_dir, env: [
-            "Daytona Computer Use healthcheck failed before launching the live verification agent.",
-            "VNC server is not started",
-        ],
-    )
-    monkeypatch.setattr(
-        runtime_plugins.docker_ops,
-        "run",
-        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker was called")),
-    )
-
-    result = run_verify_repo(
-        triage_path=results,
-        execute_app=True,
-        provider="anthropic",
-        model="claude-sonnet-4-5",
-        sandbox_mode="local",
-        computer_use="daytona",
-    )
-
-    assert result.verdicts[0].status == "blocked"
-    assert result.verdicts[0].error == "computer_use_infra_unhealthy"
-    assert any("VNC server is not started" in item for item in result.verdicts[0].evidence)
-
-
-def test_daytona_computer_use_healthcheck_uses_toolbox_api(tmp_path):
-    commands: list[str] = []
-
-    class Result:
-        returncode = 0
-        stdout = ""
-        stderr = ""
-
-        def to_dict(self):
-            return {"returncode": self.returncode, "stdout": self.stdout, "stderr": self.stderr}
-
-    class App:
-        def run(self, command, *, timeout, extra_env):
-            commands.append(command)
-            assert timeout == 60
-            assert extra_env == {"PITHOS_COMPUTER_USE": "daytona"}
-            return Result()
-
-    error = runtime_plugins._daytona_computer_use_healthcheck(
-        App(),
-        tmp_path,
-        {"PITHOS_COMPUTER_USE": "daytona"},
-    )
-
-    assert error is None
-    assert "http://127.0.0.1:2280" in commands[0]
-    assert "/computeruse/status" in commands[0]
-    assert "/computeruse/display/info" in commands[0]
-    assert "/computeruse/display/windows" in commands[0]
-    assert "/computeruse/a11y/tree" in commands[0]
-    assert "/computeruse/screenshot" in commands[0]
-    assert "/computeruse/stop" not in commands[0]
-    assert "/computeruse/start" not in commands[0]
-    assert "restart" not in commands[0]
-    assert (tmp_path / "computer-use-healthcheck" / "result.json").exists()
 
 
 def test_daytona_computer_use_continues_after_confirmed_live_agent_finding(tmp_path, monkeypatch):
@@ -1070,11 +963,6 @@ environment:
 
     monkeypatch.setattr(runtime_plugins, "run_agent_process", fake_run_agent_process)
     monkeypatch.setattr(
-        runtime_plugins,
-        "_daytona_computer_use_healthcheck",
-        lambda app, finding_dir, env: None,
-    )
-    monkeypatch.setattr(
         runtime_plugins.docker_ops,
         "run",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker was called")),
@@ -1159,11 +1047,6 @@ environment:
 
     monkeypatch.setattr(runtime_plugins, "run_agent_process", fake_run_agent_process)
     monkeypatch.setattr(
-        runtime_plugins,
-        "_daytona_computer_use_healthcheck",
-        lambda app, finding_dir, env: None,
-    )
-    monkeypatch.setattr(
         runtime_plugins.docker_ops,
         "run",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker was called")),
@@ -1229,11 +1112,6 @@ environment:
         )
 
     monkeypatch.setattr(runtime_plugins, "run_agent_process", fake_run_agent_process)
-    monkeypatch.setattr(
-        runtime_plugins,
-        "_daytona_computer_use_healthcheck",
-        lambda app, finding_dir, env: None,
-    )
     monkeypatch.setattr(
         runtime_plugins.docker_ops,
         "run",
@@ -1323,11 +1201,6 @@ environment:
         )
 
     monkeypatch.setattr(runtime_plugins, "run_agent_process", fake_run_agent_process)
-    monkeypatch.setattr(
-        runtime_plugins,
-        "_daytona_computer_use_healthcheck",
-        lambda app, finding_dir, env: None,
-    )
     monkeypatch.setattr(
         runtime_plugins.docker_ops,
         "run",

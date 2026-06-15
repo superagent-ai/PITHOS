@@ -27,7 +27,6 @@ from .computer_use import (
     COMPUTER_USE_NONE,
     DAYTONA_FORBIDDEN_API_PATHS,
     DAYTONA_SAFE_API_PATHS,
-    DAYTONA_TOOLBOX_BASE_URL,
     VERIFIER_MODEL_ENV,
     VERIFIER_PROVIDER_ENV,
     normalize_computer_use_mode,
@@ -955,28 +954,6 @@ class LiveAgentVerifier:
                     provider=provider,
                     model=model,
                 )
-                if computer_use_mode == COMPUTER_USE_DAYTONA:
-                    healthcheck_error = _daytona_computer_use_healthcheck(
-                        app,
-                        finding_dir,
-                        local_env,
-                    )
-                    if healthcheck_error:
-                        return RuntimeVerdict(
-                            finding_id=finding.id,
-                            title=finding.title,
-                            plugin=self.name,
-                            status=RUNTIME_BLOCKED,
-                            confidence="low",
-                            evidence=healthcheck_error,
-                            error="computer_use_infra_unhealthy",
-                            artifacts={
-                                "computer_use_healthcheck": str(
-                                    finding_dir / "computer-use-healthcheck"
-                                )
-                            },
-                            plan=plan.to_dict(),
-                        )
                 result = asyncio.run(
                     run_agent_process(
                         _localize_live_agent_paths(
@@ -1336,85 +1313,6 @@ def _strip_daytona_sandbox_credentials(env: dict[str, str]) -> None:
         upper = key.upper()
         if "DAYTONA" in upper or upper.startswith("SUPERAGENT"):
             env.pop(key, None)
-
-
-def _daytona_computer_use_healthcheck(
-    app: EphemeralAppSandbox,
-    finding_dir: Path,
-    env: dict[str, str],
-) -> list[str] | None:
-    health_dir = finding_dir / "computer-use-healthcheck"
-    health_dir.mkdir(parents=True, exist_ok=True)
-    command = f"""set -e
-python3 - <<'PY'
-import base64
-import json
-import pathlib
-import urllib.error
-import urllib.parse
-import urllib.request
-
-root = pathlib.Path({str(health_dir)!r})
-base = {DAYTONA_TOOLBOX_BASE_URL!r}
-
-
-def request_json(path, query=None):
-    url = f"{{base}}{{path}}"
-    if query:
-        url = f"{{url}}?{{urllib.parse.urlencode(query)}}"
-    request = urllib.request.Request(url, headers={{"Accept": "application/json"}})
-    try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            body = response.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"{{path}} returned HTTP {{e.code}}: {{body[:500]}}") from e
-    return json.loads(body) if body else {{}}
-
-
-checks = [
-    ("status", "/computeruse/status", None),
-    ("process-status", "/computeruse/process-status", None),
-    ("display", "/computeruse/display/info", None),
-    ("windows", "/computeruse/display/windows", None),
-    ("a11y-tree", "/computeruse/a11y/tree", {{"scope": "focused", "maxDepth": 1}}),
-]
-
-for name, path, query in checks:
-    payload = request_json(path, query)
-    (root / f"{{name}}.json").write_text(
-        json.dumps(payload, indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
-
-screenshot = request_json("/computeruse/screenshot", {{"showCursor": "true"}})
-(root / "screenshot.json").write_text(
-    json.dumps(screenshot, indent=2, sort_keys=True),
-    encoding="utf-8",
-)
-raw = screenshot.get("screenshot")
-if not isinstance(raw, str) or not raw:
-    raise RuntimeError("screenshot response did not include a screenshot payload")
-if raw.startswith("data:") and "," in raw:
-    raw = raw.split(",", 1)[1]
-(root / "screenshot.png").write_bytes(base64.b64decode(raw))
-PY
-"""
-    result = app.run(command, timeout=60, extra_env=env)
-    write_runtime_json(health_dir / "result.json", result.to_dict())
-    if result.returncode == 0:
-        return None
-    output = "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
-    evidence = [
-        "Daytona Computer Use healthcheck failed before launching the live verification agent.",
-        "The live agent was not started because Superagent owns Computer Use lifecycle.",
-        f"Healthcheck artifacts: {health_dir}",
-    ]
-    if output:
-        evidence.append(output[:2000])
-    else:
-        evidence.append(f"Healthcheck command exited with code {result.returncode}.")
-    return evidence
 
 
 def _profile_computer_use_mode(profile: AppRuntimeProfile) -> str:

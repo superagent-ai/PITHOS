@@ -146,10 +146,11 @@ When Daytona computer use is requested, enforce all of the following behavior:
 - Strip Daytona and Superagent sandbox-creation credentials from the live-agent environment
   (`DAYTONA_*`, `PITHOS_DAYTONA_*`, and `SUPERAGENT*`). The agent should receive access to the
   existing local API, never credentials that can create more sandboxes.
-- Run or require safe API readiness checks (`/computeruse/status`, `/computeruse/display/info`,
+- Do not add a PITHOS-owned Daytona Computer Use healthcheck. The live agent should capture initial
+  Toolbox API evidence (`/computeruse/status`, `/computeruse/display/info`,
   `/computeruse/display/windows`, `/computeruse/a11y/tree`, and `/computeruse/screenshot`) before
-  relying on Daytona Computer Use. If the API is unavailable, mark runtime verification blocked with
-  a clear setup error instead of silently falling back to non-UI verification.
+  relying on Daytona Computer Use. If the API is unavailable, the agent should emit a blocked verdict
+  instead of PITHOS silently falling back to non-UI verification.
 - Allow ordinary repo/app setup and reproduction commands, but enforce that desktop, display, VNC,
   X11, window, mouse, keyboard, screenshot, accessibility, Daytona, and Computer Use infrastructure
   operations go through the local Toolbox API only.
