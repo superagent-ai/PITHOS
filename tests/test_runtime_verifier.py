@@ -737,11 +737,13 @@ environment:
         assert "cu-api" in kwargs["system_prompt"]
         assert "cu-screenshot" in kwargs["system_prompt"]
         assert "Do not create `cu-*` wrappers" in kwargs["system_prompt"]
+        assert "must use `cu-*` commands only" in kwargs["system_prompt"]
         assert "Kimi K2.6" in kwargs["system_prompt"]
         assert "cu-a11y-tree" in kwargs["system_prompt"]
         assert "Do not kill `/usr/local/lib/daytona-computer-use`" in kwargs["system_prompt"]
         assert "Do not run" in kwargs["system_prompt"]
         assert "connection is shut down" in kwargs["system_prompt"]
+        assert "xdpyinfo before trying more actions" not in kwargs["system_prompt"]
         assert kwargs["env"]["PITHOS_COMPUTER_USE"] == "daytona"
         assert kwargs["env"][VERIFIER_PROVIDER_ENV] == "anthropic"
         assert kwargs["env"][VERIFIER_MODEL_ENV] == "claude-sonnet-4-5"
@@ -752,6 +754,28 @@ environment:
         assert "computer-use-bin" not in kwargs["env"].get("PATH", "")
         guard = kwargs["message_guard"]
         assert guard is not None
+        for command in (
+            "cu-info && cu-screenshot before.png",
+            "cu-process-status xvfb",
+            "cu-process-status x11vnc | python3 -m json.tool",
+            "npm test",
+            "python3 scripts/reproduce.py",
+        ):
+            assert (
+                guard(
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "toolCall",
+                                "name": "bash",
+                                "arguments": {"command": command},
+                            }
+                        ],
+                    }
+                )
+                is None
+            )
         for command in (
             "kill -9 $(pgrep daytona)",
             "pkill -f daytona",

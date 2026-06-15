@@ -149,6 +149,9 @@ When Daytona computer use is requested, enforce all of the following behavior:
 - Run or require a smoke check (`cu-info`) before relying on Daytona Computer Use. If the
   Superagent-provided commands are unavailable, mark runtime verification blocked with a clear setup
   error instead of silently falling back to non-UI verification.
+- Allow ordinary repo/app setup and reproduction commands, but enforce that desktop, display, VNC,
+  X11, window, mouse, keyboard, screenshot, accessibility, Daytona, and Computer Use infrastructure
+  operations go through `cu-*` commands only.
 - If a `cu-*` command reports `connection is shut down`, the live agent must stop computer-use
   attempts and emit a blocked verdict for Daytona computer-use infrastructure failure. Do not let it
   try to recover by killing `/usr/local/lib/daytona-computer-use`, killing `/usr/local/bin/daytona`,

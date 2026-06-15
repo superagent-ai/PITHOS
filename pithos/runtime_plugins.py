@@ -1445,8 +1445,10 @@ Superagent has already installed the `cu-*` computer-use primitives in this Dayt
 commands directly from bash; do not create wrappers, call a Daytona API yourself, or start a nested
 desktop.
 
-Do not kill, restart, replace, or repair Daytona computer-use infrastructure. In particular, do not
-kill `/usr/local/lib/daytona-computer-use`, `/usr/local/bin/daytona`, or PID 1, and do not run
+Every desktop, display, window, mouse, keyboard, screenshot, accessibility, VNC, X11, Daytona, and
+Computer Use infrastructure operation must go through a `cu-*` command. Do not kill, restart,
+replace, or repair Daytona computer-use infrastructure. In particular, do not kill
+`/usr/local/lib/daytona-computer-use`, `/usr/local/bin/daytona`, or PID 1, and do not run
 `/usr/local/bin/daytona`. If a `cu-*` command returns `connection is shut down`, stop computer-use
 attempts and mark runtime verification blocked due to Daytona computer-use infrastructure failure.
 
@@ -1521,27 +1523,22 @@ def _daytona_message_guard(msg: dict) -> str | None:
 
 def _blocked_daytona_bash_command_reason(command: str) -> str | None:
     normalized = _normalize_daytona_command_text(command)
-    if re.search(r"\b(?:vncdo|vncdotool|x11vnc|xvfb|novnc|xdotool|xwininfo|xprop|wmctrl|xdpyinfo)\b", normalized):
-        return "attempted to access Daytona desktop infrastructure outside cu-* commands"
-    if re.search(r"/dev/tcp/(?:127\.0\.0\.1|localhost)/(?:5900|5901|6080|22221|2280)\b", normalized):
-        return "attempted to probe Daytona desktop or computer-use ports directly"
-    if re.search(r"\b(?:nc|netcat|telnet|curl)\b[^\n;&|]*(?:127\.0\.0\.1|localhost)[^\n;&|]*(?:5900|5901|6080|22221|2280)\b", normalized):
-        return "attempted to probe Daytona desktop or computer-use ports directly"
-    if "/usr/local/bin/daytona" in normalized:
-        return "attempted to run or inspect /usr/local/bin/daytona"
-    if "/usr/local/lib/daytona-computer-use" in normalized:
-        return "attempted to run or inspect /usr/local/lib/daytona-computer-use"
-    if re.search(r"(?:^|[\s;&|()])(?:sudo\s+)?(?:/usr/bin/|/bin/)?kill\b", normalized):
-        if re.search(r"\bdaytona(?:-computer-use)?\b", normalized):
+    for segment in _daytona_bash_segments(normalized):
+        command_name = _daytona_segment_command_name(segment)
+        if command_name.startswith("cu-"):
+            continue
+        if _segment_references_daytona_port(segment):
+            return "attempted to probe Daytona desktop or computer-use ports directly"
+        if "/usr/local/bin/daytona" in segment:
+            return "attempted to access /usr/local/bin/daytona outside cu-* commands"
+        if "/usr/local/lib/daytona-computer-use" in segment:
+            return "attempted to access /usr/local/lib/daytona-computer-use outside cu-* commands"
+        if _segment_runs_daytona_desktop_tool(segment, command_name):
+            return "attempted to access Daytona desktop infrastructure outside cu-* commands"
+        if _segment_kills_daytona_infra(segment, command_name):
             return "attempted to kill Daytona computer-use processes"
-        if re.search(
-            r"(?:^|[\s;&|])(?:sudo\s+)?(?:/usr/bin/|/bin/)?kill\b[^\n;&|]*\b1\b", normalized
-        ):
+        if _segment_kills_pid_one(segment, command_name):
             return "attempted to kill PID 1"
-    if re.search(
-        r"(?:^|[\s;&|()])(?:sudo\s+)?(?:/usr/bin/|/bin/)?(?:pkill|killall)\b", normalized
-    ) and re.search(r"\bdaytona(?:-computer-use)?\b", normalized):
-        return "attempted to kill Daytona computer-use processes"
     return None
 
 
@@ -1549,6 +1546,84 @@ def _normalize_daytona_command_text(command: str) -> str:
     for dash in ("\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2212"):
         command = command.replace(dash, "-")
     return command.lower()
+
+
+def _daytona_bash_segments(command: str) -> list[str]:
+    return [
+        segment.strip()
+        for segment in re.split(r"\s*(?:&&|\|\||;|\n|\|)\s*", command)
+        if segment.strip()
+    ]
+
+
+def _daytona_segment_command_name(segment: str) -> str:
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        tokens = segment.split()
+    idx = 0
+    while idx < len(tokens) and re.match(r"^[a-z_][a-z0-9_]*=", tokens[idx]):
+        idx += 1
+    while idx < len(tokens) and Path(tokens[idx]).name in {"sudo", "env", "command"}:
+        idx += 1
+        while idx < len(tokens) and re.match(r"^[a-z_][a-z0-9_]*=", tokens[idx]):
+            idx += 1
+    if idx >= len(tokens):
+        return ""
+    return Path(tokens[idx]).name
+
+
+def _segment_references_daytona_port(segment: str) -> bool:
+    if re.search(r"/dev/tcp/(?:127\.0\.0\.1|localhost)/(?:5900|5901|6080|22221|2280)\b", segment):
+        return True
+    return bool(
+        re.search(
+            r"\b(?:nc|netcat|telnet|curl|lsof|ss|netstat)\b[^\n;&|]*"
+            r"(?:127\.0\.0\.1|localhost|:)(?:\s+|:)?(?:5900|5901|6080|22221|2280)\b",
+            segment,
+        )
+    )
+
+
+def _segment_runs_daytona_desktop_tool(segment: str, command_name: str) -> bool:
+    desktop_tools = {
+        "vncdo",
+        "vncdotool",
+        "x11vnc",
+        "xvfb",
+        "xvfb-run",
+        "novnc",
+        "xdotool",
+        "xwininfo",
+        "xprop",
+        "wmctrl",
+        "xdpyinfo",
+    }
+    if command_name in desktop_tools:
+        return True
+    return bool(
+        command_name in {"bash", "sh", "timeout", "python", "python3", "node", "npx"}
+        and re.search(
+            r"\b(?:" + "|".join(re.escape(tool) for tool in desktop_tools) + r")\b", segment
+        )
+    )
+
+
+def _segment_kills_daytona_infra(segment: str, command_name: str) -> bool:
+    if command_name in {"kill", "pkill", "killall"}:
+        return bool(re.search(r"\bdaytona(?:-computer-use)?\b", segment))
+    return bool(
+        command_name in {"bash", "sh", "timeout"}
+        and re.search(r"\b(?:kill|pkill|killall)\b[^\n;&|]*\bdaytona(?:-computer-use)?\b", segment)
+    )
+
+
+def _segment_kills_pid_one(segment: str, command_name: str) -> bool:
+    if command_name == "kill":
+        return bool(re.search(r"\b1\b", segment))
+    return bool(
+        command_name in {"bash", "sh", "timeout"} and re.search(r"\bkill\b[^\n;&|]*\b1\b", segment)
+    )
 
 
 def _message_contains_text(msg: dict, needle: str) -> bool:
@@ -1669,6 +1744,8 @@ Daytona Computer Use:
 - Do not kill `/usr/local/lib/daytona-computer-use`, `/usr/local/bin/daytona`, or PID 1. Do not run
   `/usr/local/bin/daytona`, and do not restart Xvfb, x11vnc, noVNC, xfce, Daytona services, or
   Daytona Computer Use.
+- Do not use raw VNC, X11, window-manager, display, or Daytona infrastructure commands directly.
+  Desktop/computer-use control and diagnostics must use `cu-*` commands only.
 - Use the Superagent-provided bash commands to control the existing desktop:
   `cu-info`, `cu-status`, `cu-display`, `cu-windows`, `cu-position`, `cu-screenshot`,
   `cu-screenshot-region`, `cu-screenshot-compressed`, `cu-click`, `cu-right-click`,
@@ -1686,8 +1763,8 @@ Daytona Computer Use:
 - Treat coordinates as screenshot/API-space coordinates when display scaling is reported.
 - If any `cu-*` command returns `connection is shut down`, stop using computer-use commands and emit a
   blocked verdict with evidence that Daytona computer-use infrastructure is unavailable.
-- If UI actions do not affect the expected screen, check `DISPLAY`, run `cu-info`, and use
-  diagnostics such as `xdpyinfo` before trying more actions.
+- If UI actions do not affect the expected screen, use `cu-info`, `cu-display`, `cu-windows`,
+  `cu-process-status`, and `cu-a11y-tree` diagnostics before trying more actions.
 """
     )
 

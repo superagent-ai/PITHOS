@@ -166,10 +166,12 @@ click aliases, mouse movement/button control, keyboard input/hotkeys, scrolling,
 dragging, accessibility-tree inspection, recordings, and `cu-api` for raw
 computer-use calls. The live-agent prompt tells Pi to use normal investigation
 tools as needed, but always verify through `cu-*` computer-use evidence before
-accepting a runtime verdict. Multimodal Pi models such as Kimi K2.6 can inspect
-saved screenshot artifacts directly; when image inspection is unavailable or
-ambiguous, agents should corroborate with textual UI evidence such as
-`cu-a11y-tree`, DOM output, terminal logs, and app responses. PITHOS strips
+accepting a runtime verdict. Normal repo/app commands are still allowed, but
+desktop, display, VNC, X11, window, mouse, keyboard, screenshot, and
+accessibility operations must use `cu-*`. Multimodal Pi models such as Kimi K2.6
+can inspect saved screenshot artifacts directly; when image inspection is
+unavailable or ambiguous, agents should corroborate with textual UI evidence
+such as `cu-a11y-tree`, DOM output, terminal logs, and app responses. PITHOS strips
 Daytona/Superagent sandbox-creation credentials from the live-agent environment
 so the agent can use only the existing Superagent-provided primitives. PITHOS
 also hard-blocks live-agent bash attempts to kill Daytona processes, run Daytona

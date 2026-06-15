@@ -107,10 +107,13 @@ PITHOS does not start Daytona, Xvfb, XFCE, x11vnc, or noVNC, and it does not
 create `cu-*` wrappers, run `/usr/local/bin/daytona`, kill Daytona processes, or
 restart desktop/computer-use services. It hard-blocks live-agent bash attempts
 to kill Daytona processes, run Daytona binaries, or continue after `cu-*`
-reports `connection is shut down`. Superagent provides the installed commands
-for display/window inspection, screenshots, mouse clicks and movement, keyboard
-input/hotkeys, scrolling, dragging, accessibility-tree inspection, recordings,
-and raw computer-use calls. Multimodal Pi models such as Kimi K2.6 can inspect
+reports `connection is shut down`. Normal repo/app commands are still allowed,
+but desktop, display, VNC, X11, window, mouse, keyboard, screenshot, and
+accessibility operations must use Superagent's installed `cu-*` commands.
+Superagent provides commands for display/window inspection, screenshots, mouse
+clicks and movement, keyboard input/hotkeys, scrolling, dragging,
+accessibility-tree inspection, recordings, and raw computer-use calls.
+Multimodal Pi models such as Kimi K2.6 can inspect
 saved screenshot artifacts directly; agents should fall back to textual UI
 evidence such as `cu-a11y-tree`, DOM output, terminal logs, and app responses
 when image inspection is unavailable or ambiguous.
