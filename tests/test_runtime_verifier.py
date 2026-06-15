@@ -278,9 +278,10 @@ def test_runtime_preflight_records_daytona_computer_use(tmp_path):
 
     assert result.preflight["computer_use"] == "daytona"
     assert result.preflight["ready"] is True
-    assert "cu-screenshot" in result.preflight["computer_use_daytona"]["commands"]
-    assert "cu-right-click" in result.preflight["computer_use_daytona"]["commands"]
-    assert "cu-api" in result.preflight["computer_use_daytona"]["commands"]
+    assert result.preflight["computer_use_daytona"]["toolbox_base_url"] == "http://127.0.0.1:2280"
+    assert "/computeruse/screenshot" in result.preflight["computer_use_daytona"]["safe_api_paths"]
+    assert "/computeruse/a11y/tree" in result.preflight["computer_use_daytona"]["safe_api_paths"]
+    assert "/computeruse/stop" in result.preflight["computer_use_daytona"]["forbidden_api_paths"]
     assert result.profile.verification["computer_use"] == "daytona"
 
 
@@ -718,28 +719,28 @@ environment:
 
     async def fake_run_agent_process(prompt, **kwargs):
         assert kwargs["tools"] == ["read", "bash"]
-        assert "Mandatory Daytona Desktop Verification" in prompt
-        assert "Superagent has already installed the `cu-*`" in prompt
-        assert "Open and use desktop-visible tools for verification" in prompt
+        assert kwargs["skill_paths"]
+        assert kwargs["skill_paths"][0].endswith("pithos/skills/daytona-computer-use")
+        assert "Mandatory Daytona Desktop Verification Skill" in prompt
+        assert "daytona-computer-use" in prompt
+        assert "http://127.0.0.1:2280" in prompt
+        assert "do not use `cu-*` shim commands" in prompt
+        assert "Open and use desktop-visible software" in prompt
         assert "open a browser to the local URL" in prompt
         assert "visible terminal" in prompt
         assert "GPT-5.5" in prompt
-        assert "cu-a11y-tree" in prompt
-        assert "Do not kill" in prompt
-        assert "/usr/local/lib/daytona-computer-use" in prompt
-        assert "connection is shut down" in prompt
+        assert "/computeruse/a11y/tree" in prompt
         assert "Daytona Computer Use" in kwargs["system_prompt"]
         assert "Superagent Daytona sandbox" in kwargs["system_prompt"]
-        assert "installed the" in kwargs["system_prompt"]
+        assert "enabled" in kwargs["system_prompt"]
+        assert "daytona-computer-use" in kwargs["system_prompt"]
         assert "verified through visible desktop interaction" in kwargs["system_prompt"]
         assert "Cursor agent verifying a feature" in kwargs["system_prompt"]
-        assert "cu-right-click" in kwargs["system_prompt"]
-        assert "cu-api" in kwargs["system_prompt"]
-        assert "cu-screenshot" in kwargs["system_prompt"]
-        assert "Do not create `cu-*` wrappers" in kwargs["system_prompt"]
-        assert "must use `cu-*` commands only" in kwargs["system_prompt"]
+        assert "/computeruse/screenshot" in kwargs["system_prompt"]
+        assert "Do not use `cu-*` shim commands" in kwargs["system_prompt"]
+        assert "local Toolbox API only" in kwargs["system_prompt"]
         assert "GPT-5.5" in kwargs["system_prompt"]
-        assert "cu-a11y-tree" in kwargs["system_prompt"]
+        assert "/computeruse/a11y/tree" in kwargs["system_prompt"]
         assert "Do not kill `/usr/local/lib/daytona-computer-use`" in kwargs["system_prompt"]
         assert "Do not run" in kwargs["system_prompt"]
         assert "connection is shut down" in kwargs["system_prompt"]
@@ -755,9 +756,9 @@ environment:
         guard = kwargs["message_guard"]
         assert guard is not None
         for command in (
-            "cu-info && cu-screenshot before.png",
-            "cu-process-status xvfb",
-            "cu-process-status x11vnc | python3 -m json.tool",
+            "curl -fsS http://127.0.0.1:2280/computeruse/status",
+            "curl -fsS 'http://127.0.0.1:2280/computeruse/a11y/tree?scope=focused&maxDepth=1'",
+            "python3 - <<'PY'\nprint('http://127.0.0.1:2280/computeruse/screenshot')\nPY",
             "npm test",
             "python3 scripts/reproduce.py",
         ):
@@ -777,6 +778,7 @@ environment:
                 is None
             )
         for command in (
+            "cu-info && cu-screenshot before.png",
             "kill -9 $(pgrep daytona)",
             "pkill -f daytona",
             "killall daytona",
@@ -794,6 +796,9 @@ environment:
             "nc -zv 127.0.0.1 5901",
             "telnet localhost 5901",
             "curl -v telnet://127.0.0.1:5901",
+            "curl -fsS -X POST http://127.0.0.1:2280/computeruse/stop",
+            "curl -fsS -X POST http://127.0.0.1:2280/computeruse/start",
+            "curl -fsS -X POST http://127.0.0.1:2280/computeruse/process/xvfb/restart",
         ):
             reason = guard(
                 {
@@ -812,7 +817,12 @@ environment:
         reason = guard(
             {
                 "role": "toolResult",
-                "content": [{"type": "text", "text": "cu-info: connection is shut down"}],
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "GET /computeruse/status: connection is shut down",
+                    }
+                ],
             }
         )
         assert reason is not None
@@ -821,7 +831,7 @@ environment:
             {
                 "status": "not_reproduced",
                 "confidence": "high",
-                "evidence": ["ran cu-info and cu-screenshot before verification"],
+                "evidence": ["called /computeruse/status and /computeruse/screenshot"],
             }
         )
         return SimpleNamespace(
@@ -833,7 +843,12 @@ environment:
                         {
                             "type": "toolCall",
                             "name": "bash",
-                            "arguments": {"command": "cu-info && cu-screenshot before.png"},
+                            "arguments": {
+                                "command": (
+                                    "curl -fsS http://127.0.0.1:2280/computeruse/status && "
+                                    "curl -fsS http://127.0.0.1:2280/computeruse/screenshot"
+                                )
+                            },
                         }
                     ],
                 }
@@ -915,14 +930,6 @@ environment:
         ],
     )
     monkeypatch.setattr(
-        runtime_plugins,
-        "_daytona_computer_use_recycle",
-        lambda app, finding_dir, env, initial_error: [
-            "PITHOS attempted one orchestrator-owned Computer Use stop/start recycle.",
-            "VNC server is not started",
-        ],
-    )
-    monkeypatch.setattr(
         runtime_plugins.docker_ops,
         "run",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker was called")),
@@ -942,106 +949,7 @@ environment:
     assert any("VNC server is not started" in item for item in result.verdicts[0].evidence)
 
 
-def test_daytona_computer_use_recycles_before_live_agent(tmp_path, monkeypatch):
-    repo = tmp_path / "app"
-    repo.mkdir()
-    profile = repo / ".pithos" / "runtime.yaml"
-    profile.parent.mkdir()
-    profile.write_text(
-        """
-verification:
-  execute_app: true
-environment:
-  sandbox: local
-""",
-        encoding="utf-8",
-    )
-    results = tmp_path / "results" / "app" / "run"
-    results.mkdir(parents=True)
-    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
-    (results / "VULN-FINDINGS.json").write_text(
-        json.dumps(
-            [
-                {
-                    "id": "F001",
-                    "title": "Generic live authorization bypass",
-                    "category": "authorization bypass",
-                    "files": ["src/server.ts"],
-                }
-            ]
-        )
-    )
-    (results / "TRIAGE.json").write_text(
-        json.dumps({"findings": [{"id": "F001", "title": "Generic live authorization bypass"}]})
-    )
-
-    calls = {"agent": 0, "recycle": 0, "healthcheck": 0}
-
-    def fake_healthcheck(app, finding_dir, env, *, artifact_name="computer-use-healthcheck"):
-        calls["healthcheck"] += 1
-        if calls["healthcheck"] == 1:
-            return [
-                "Daytona Computer Use healthcheck failed before launching the live verification agent.",
-                "x protocol authentication refused: Maximum number of clients reached",
-            ]
-        assert artifact_name == "computer-use-healthcheck-after-recycle"
-        return None
-
-    def fake_recycle(app, finding_dir, env, initial_error):
-        calls["recycle"] += 1
-        assert "Maximum number of clients reached" in "\n".join(initial_error)
-        return None
-
-    async def fake_run_agent_process(prompt, **kwargs):
-        calls["agent"] += 1
-        payload = json.dumps(
-            {
-                "status": "not_reproduced",
-                "confidence": "high",
-                "evidence": ["ran cu-info and cu-screenshot before verification"],
-            }
-        )
-        return SimpleNamespace(
-            error=None,
-            messages=[
-                {
-                    "role": "assistant",
-                    "content": [
-                        {
-                            "type": "toolCall",
-                            "name": "bash",
-                            "arguments": {"command": "cu-info && cu-screenshot before.png"},
-                        }
-                    ],
-                }
-            ],
-            last_assistant_message=payload,
-            find_tagged_message=lambda _tag: payload,
-        )
-
-    monkeypatch.setattr(runtime_plugins, "run_agent_process", fake_run_agent_process)
-    monkeypatch.setattr(runtime_plugins, "_daytona_computer_use_healthcheck", fake_healthcheck)
-    monkeypatch.setattr(runtime_plugins, "_daytona_computer_use_recycle", fake_recycle)
-    monkeypatch.setattr(
-        runtime_plugins.docker_ops,
-        "run",
-        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker was called")),
-    )
-
-    result = run_verify_repo(
-        triage_path=results,
-        execute_app=True,
-        provider="anthropic",
-        model="claude-sonnet-4-5",
-        sandbox_mode="local",
-        computer_use="daytona",
-    )
-
-    assert calls == {"agent": 1, "recycle": 1, "healthcheck": 2}
-    assert result.verdicts[0].status == "not_reproduced"
-
-
-def test_daytona_computer_use_recycle_uses_cu_api(tmp_path):
+def test_daytona_computer_use_healthcheck_uses_toolbox_api(tmp_path):
     commands: list[str] = []
 
     class Result:
@@ -1055,27 +963,30 @@ def test_daytona_computer_use_recycle_uses_cu_api(tmp_path):
     class App:
         def run(self, command, *, timeout, extra_env):
             commands.append(command)
-            assert timeout == 90
+            assert timeout == 60
             assert extra_env == {"PITHOS_COMPUTER_USE": "daytona"}
             return Result()
 
-    error = runtime_plugins._daytona_computer_use_recycle(
+    error = runtime_plugins._daytona_computer_use_healthcheck(
         App(),
         tmp_path,
         {"PITHOS_COMPUTER_USE": "daytona"},
-        ["initial healthcheck failed"],
     )
 
     assert error is None
-    assert "cu-api POST /stop" in commands[0]
-    assert "cu-api POST /start" in commands[0]
-    assert "curl" not in commands[0]
-    assert (tmp_path / "computer-use-recycle" / "result.json").exists()
+    assert "http://127.0.0.1:2280" in commands[0]
+    assert "/computeruse/status" in commands[0]
+    assert "/computeruse/display/info" in commands[0]
+    assert "/computeruse/display/windows" in commands[0]
+    assert "/computeruse/a11y/tree" in commands[0]
+    assert "/computeruse/screenshot" in commands[0]
+    assert "/computeruse/stop" not in commands[0]
+    assert "/computeruse/start" not in commands[0]
+    assert "restart" not in commands[0]
+    assert (tmp_path / "computer-use-healthcheck" / "result.json").exists()
 
 
-def test_daytona_computer_use_continues_after_confirmed_live_agent_finding(
-    tmp_path, monkeypatch
-):
+def test_daytona_computer_use_continues_after_confirmed_live_agent_finding(tmp_path, monkeypatch):
     repo = tmp_path / "app"
     repo.mkdir()
     profile = repo / ".pithos" / "runtime.yaml"
@@ -1131,7 +1042,7 @@ environment:
             {
                 "status": status,
                 "confidence": "high",
-                "evidence": ["ran cu-info and cu-screenshot before verification"],
+                "evidence": ["called /computeruse/status and /computeruse/screenshot"],
             }
         )
         return SimpleNamespace(
@@ -1143,7 +1054,12 @@ environment:
                         {
                             "type": "toolCall",
                             "name": "bash",
-                            "arguments": {"command": "cu-info && cu-screenshot before.png"},
+                            "arguments": {
+                                "command": (
+                                    "curl -fsS http://127.0.0.1:2280/computeruse/status && "
+                                    "curl -fsS http://127.0.0.1:2280/computeruse/screenshot"
+                                )
+                            },
                         }
                     ],
                 }
@@ -1263,7 +1179,7 @@ environment:
     )
 
     assert result.verdicts[0].status == "blocked"
-    assert result.verdicts[0].error == "missing Daytona computer-use evidence"
+    assert result.verdicts[0].error == "missing Daytona computer-use API evidence"
 
 
 def test_daytona_guard_error_blocks_live_agent_verdict(tmp_path, monkeypatch):
@@ -1387,7 +1303,12 @@ environment:
                         {
                             "type": "toolCall",
                             "name": "bash",
-                            "arguments": {"command": "cu-info && cu-screenshot before.png"},
+                            "arguments": {
+                                "command": (
+                                    "curl -fsS http://127.0.0.1:2280/computeruse/status && "
+                                    "curl -fsS http://127.0.0.1:2280/computeruse/screenshot"
+                                )
+                            },
                         },
                         {
                             "type": "toolCall",

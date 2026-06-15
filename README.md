@@ -92,9 +92,9 @@ pithos run /path/to/repo \
   --runtime-profile /path/to/repo/.pithos/runtime.yaml
 ```
 
-When Superagent has already started Daytona Computer Use for the outer sandbox and
-installed its `cu-*` primitives, PITHOS can require the live Pi verification agent
-to use them:
+When Superagent has already started Daytona Computer Use and enabled recordings for
+the outer sandbox, PITHOS can require the live Pi verification agent to use the
+local Daytona Toolbox Computer Use API through a bundled Pi skill:
 
 ```bash
 pithos run /path/to/repo \
@@ -103,20 +103,20 @@ pithos run /path/to/repo \
   --computer-use daytona
 ```
 
-PITHOS does not start Daytona, Xvfb, XFCE, x11vnc, or noVNC, and it does not
-create `cu-*` wrappers, run `/usr/local/bin/daytona`, kill Daytona processes, or
-restart desktop/computer-use services. It hard-blocks live-agent bash attempts
-to kill Daytona processes, run Daytona binaries, or continue after `cu-*`
-reports `connection is shut down`. Normal repo/app commands are still allowed,
-but desktop, display, VNC, X11, window, mouse, keyboard, screenshot, and
-accessibility operations must use Superagent's installed `cu-*` commands.
-Superagent provides commands for display/window inspection, screenshots, mouse
-clicks and movement, keyboard input/hotkeys, scrolling, dragging,
-accessibility-tree inspection, recordings, and raw computer-use calls.
-Multimodal Pi models such as Kimi K2.6 can inspect
-saved screenshot artifacts directly; agents should fall back to textual UI
-evidence such as `cu-a11y-tree`, DOM output, terminal logs, and app responses
-when image inspection is unavailable or ambiguous.
+PITHOS loads `pithos/skills/daytona-computer-use` for the live Pi agent. The
+skill documents `http://127.0.0.1:2280/computeruse/...` endpoints for status,
+display/window inspection, screenshots, mouse/keyboard control, accessibility,
+and recordings. PITHOS does not start Daytona, Xvfb, XFCE, x11vnc, or noVNC,
+and it does not create wrappers, run `/usr/local/bin/daytona`, kill Daytona
+processes, or restart desktop/computer-use services. It hard-blocks live-agent
+bash attempts to kill Daytona processes, run Daytona binaries, use raw VNC/X11
+tools, call stop/start/restart Computer Use endpoints, or continue after the
+Toolbox API reports `connection is shut down`. Normal repo/app commands are
+still allowed, but desktop evidence must come from the Toolbox API. Multimodal
+Pi models such as GPT-5.5 can inspect saved screenshot artifacts directly;
+agents should fall back to textual UI evidence such as `/computeruse/a11y/tree`,
+DOM output, terminal logs, and app responses when image inspection is
+unavailable or ambiguous.
 
 If setup is incomplete, PITHOS writes `verify/RUNTIME-SETUP.md` with the missing
 env vars, personas, mocks, or profile fields. Live verification does not load

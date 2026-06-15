@@ -303,6 +303,7 @@ async def run_agent_process(
     tools: list[str] | None = None,
     system_prompt: str | None = None,
     enable_extensions: bool = False,
+    skill_paths: Sequence[str] | None = None,
     message_guard: MessageGuard | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> AgentResult:
@@ -357,6 +358,8 @@ async def run_agent_process(
             cmd += ["--tools", ",".join(tool_list)] if tool_list else ["--no-tools"]
             if system_prompt:
                 cmd += ["--system-prompt", system_prompt]
+            for skill_path in skill_paths or ():
+                cmd += ["--skill", skill_path]
             # On resume the session already holds the full context; a short
             # "continue" nudges pi to keep going. First launch sends the prompt.
             cmd += ["continue"] if attempt > 0 else [prompt]
@@ -535,6 +538,7 @@ async def run_agent(
     tools: list[str] | None = None,
     system_prompt: str | None = None,
     enable_extensions: bool = False,
+    skill_paths: Sequence[str] | None = None,
     message_guard: MessageGuard | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> AgentResult:
@@ -573,6 +577,7 @@ async def run_agent(
         tools=tools,
         system_prompt=system_prompt,
         enable_extensions=enable_extensions,
+        skill_paths=skill_paths,
         message_guard=message_guard,
         event_sink=event_sink,
     )

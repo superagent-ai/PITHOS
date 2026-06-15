@@ -16,7 +16,9 @@ from typing import Any
 from .computer_use import (
     COMPUTER_USE_DAYTONA,
     COMPUTER_USE_NONE,
-    DAYTONA_COMMANDS,
+    DAYTONA_FORBIDDEN_API_PATHS,
+    DAYTONA_SAFE_API_PATHS,
+    DAYTONA_TOOLBOX_BASE_URL,
     normalize_computer_use_mode,
 )
 from .events import NULL_EVENT_SINK, EventSinkLike, artifact_data
@@ -555,7 +557,7 @@ def _environment_preflight(
         if backend != "local":
             issues.append(
                 "Daytona computer use controls the outer Superagent desktop; use "
-                "--sandbox-mode local so live agents can run Superagent-provided cu-* commands "
+                "--sandbox-mode local so live agents can call the local Daytona Toolbox API "
                 "in that environment"
             )
     if execute_app and profile.inferred and not allow_inferred_runtime:
@@ -606,7 +608,17 @@ def _environment_preflight(
         "sandbox_backend": backend,
         "computer_use": computer_use_mode,
         "computer_use_daytona": {
-            "commands": list(DAYTONA_COMMANDS) if computer_use_mode == COMPUTER_USE_DAYTONA else [],
+            "toolbox_base_url": (
+                DAYTONA_TOOLBOX_BASE_URL if computer_use_mode == COMPUTER_USE_DAYTONA else None
+            ),
+            "safe_api_paths": (
+                list(DAYTONA_SAFE_API_PATHS) if computer_use_mode == COMPUTER_USE_DAYTONA else []
+            ),
+            "forbidden_api_paths": (
+                list(DAYTONA_FORBIDDEN_API_PATHS)
+                if computer_use_mode == COMPUTER_USE_DAYTONA
+                else []
+            ),
         },
         "terminals": profile.terminals,
         "services": sorted(profile.services.keys()),

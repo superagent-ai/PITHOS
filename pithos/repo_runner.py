@@ -284,9 +284,7 @@ def _merge_triage_with_findings(
     if not isinstance(triage_items, list):
         return triage
     static_by_id = {
-        str(item.get("id")): item
-        for item in findings
-        if isinstance(item, dict) and item.get("id")
+        str(item.get("id")): item for item in findings if isinstance(item, dict) and item.get("id")
     }
     merged_items: list[Any] = []
     for item in triage_items:

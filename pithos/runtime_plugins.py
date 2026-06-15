@@ -25,7 +25,9 @@ from .computer_use import (
     COMPUTER_USE_DAYTONA,
     COMPUTER_USE_ENV,
     COMPUTER_USE_NONE,
-    DAYTONA_COMMANDS,
+    DAYTONA_FORBIDDEN_API_PATHS,
+    DAYTONA_SAFE_API_PATHS,
+    DAYTONA_TOOLBOX_BASE_URL,
     VERIFIER_MODEL_ENV,
     VERIFIER_PROVIDER_ENV,
     normalize_computer_use_mode,
@@ -960,56 +962,21 @@ class LiveAgentVerifier:
                         local_env,
                     )
                     if healthcheck_error:
-                        initial_healthcheck_error = healthcheck_error
-                        recycle_error = _daytona_computer_use_recycle(
-                            app,
-                            finding_dir,
-                            local_env,
-                            initial_healthcheck_error,
+                        return RuntimeVerdict(
+                            finding_id=finding.id,
+                            title=finding.title,
+                            plugin=self.name,
+                            status=RUNTIME_BLOCKED,
+                            confidence="low",
+                            evidence=healthcheck_error,
+                            error="computer_use_infra_unhealthy",
+                            artifacts={
+                                "computer_use_healthcheck": str(
+                                    finding_dir / "computer-use-healthcheck"
+                                )
+                            },
+                            plan=plan.to_dict(),
                         )
-                        if not recycle_error:
-                            post_recycle_healthcheck_error = _daytona_computer_use_healthcheck(
-                                app,
-                                finding_dir,
-                                local_env,
-                                artifact_name="computer-use-healthcheck-after-recycle",
-                            )
-                            healthcheck_error = (
-                                [
-                                    "Daytona Computer Use remained unhealthy after one "
-                                    "orchestrator-owned recycle.",
-                                    "Initial healthcheck failure:",
-                                    *initial_healthcheck_error,
-                                    "Post-recycle healthcheck failure:",
-                                    *post_recycle_healthcheck_error,
-                                ]
-                                if post_recycle_healthcheck_error
-                                else None
-                            )
-                        if recycle_error or healthcheck_error:
-                            evidence = recycle_error or healthcheck_error
-                            return RuntimeVerdict(
-                                finding_id=finding.id,
-                                title=finding.title,
-                                plugin=self.name,
-                                status=RUNTIME_BLOCKED,
-                                confidence="low",
-                                evidence=evidence,
-                                error="computer_use_infra_unhealthy",
-                                artifacts={
-                                    "computer_use_healthcheck": str(
-                                        finding_dir / "computer-use-healthcheck"
-                                    ),
-                                    "computer_use_recycle": str(
-                                        finding_dir / "computer-use-recycle"
-                                    ),
-                                    "computer_use_healthcheck_after_recycle": str(
-                                        finding_dir
-                                        / "computer-use-healthcheck-after-recycle"
-                                    ),
-                                },
-                                plan=plan.to_dict(),
-                            )
                 result = asyncio.run(
                     run_agent_process(
                         _localize_live_agent_paths(
@@ -1031,6 +998,7 @@ class LiveAgentVerifier:
                             repo_path=app.repo_copy,
                             artifacts_path=finding_dir,
                         ),
+                        skill_paths=_live_agent_skill_paths(computer_use_mode),
                         message_guard=_live_agent_message_guard(computer_use_mode),
                         event_sink=getattr(self, "event_sink", NULL_EVENT_SINK),
                     )
@@ -1069,6 +1037,7 @@ class LiveAgentVerifier:
                         progress_prefix=f"[verify:{finding.id}]",
                         tools=_live_agent_tools(computer_use_mode),
                         system_prompt=_live_agent_system_prompt(computer_use_mode),
+                        skill_paths=_live_agent_skill_paths(computer_use_mode),
                         message_guard=_live_agent_message_guard(computer_use_mode),
                         event_sink=getattr(self, "event_sink", NULL_EVENT_SINK),
                     )
@@ -1132,10 +1101,10 @@ class LiveAgentVerifier:
                     confidence="low",
                     evidence=[
                         "Daytona computer use was requested, but the live-agent transcript did "
-                        "not include any cu-* computer-use command.",
+                        "not include any Daytona Toolbox Computer Use API call.",
                         *daytona_policy,
                     ],
-                    error="missing Daytona computer-use evidence",
+                    error="missing Daytona computer-use API evidence",
                     artifacts={"transcript": str(finding_dir / "live-agent-transcript.jsonl")},
                     plan=plan.to_dict(),
                 )
@@ -1373,60 +1342,63 @@ def _daytona_computer_use_healthcheck(
     app: EphemeralAppSandbox,
     finding_dir: Path,
     env: dict[str, str],
-    *,
-    artifact_name: str = "computer-use-healthcheck",
 ) -> list[str] | None:
-    health_dir = finding_dir / artifact_name
+    health_dir = finding_dir / "computer-use-healthcheck"
     health_dir.mkdir(parents=True, exist_ok=True)
-    q = shlex.quote(str(health_dir))
     command = f"""set -e
-for cmd in cu-info cu-status cu-display cu-windows cu-a11y-tree cu-screenshot cu-process-status; do
-  command -v "$cmd" >/dev/null || {{ echo "missing $cmd" >&2; exit 127; }}
-done
-cu-info > {q}/cu-info.json
-cu-status > {q}/cu-status.json
-cu-display > {q}/cu-display.json
-cu-windows > {q}/cu-windows.json
-cu-process-status xvfb > {q}/process-xvfb.json
-cu-process-status xfce > {q}/process-xfce.json
-cu-process-status x11vnc > {q}/process-x11vnc.json
-cu-process-status novnc > {q}/process-novnc.json
 python3 - <<'PY'
+import base64
 import json
 import pathlib
-import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 
 root = pathlib.Path({str(health_dir)!r})
-processes = ("xvfb", "xfce", "x11vnc", "novnc")
+base = {DAYTONA_TOOLBOX_BASE_URL!r}
 
 
-def is_running(value):
-    if isinstance(value, list):
-        return any(is_running(item) for item in value)
-    if not isinstance(value, dict):
-        return False
-    if any(value.get(key) is True for key in ("running", "ready", "started", "healthy")):
-        return True
-    status = str(value.get("status") or value.get("state") or value.get("phase") or "").lower()
-    if status in {"running", "ready", "started", "healthy", "up"}:
-        return True
-    return any(is_running(item) for item in value.values() if isinstance(item, (dict, list)))
+def request_json(path, query=None):
+    url = f"{{base}}{{path}}"
+    if query:
+        url = f"{{url}}?{{urllib.parse.urlencode(query)}}"
+    request = urllib.request.Request(url, headers={{"Accept": "application/json"}})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            body = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"{{path}} returned HTTP {{e.code}}: {{body[:500]}}") from e
+    return json.loads(body) if body else {{}}
 
 
-unhealthy = []
-for process in processes:
-    data = json.loads((root / f"process-{{process}}.json").read_text(encoding="utf-8"))
-    if not is_running(data):
-        unhealthy.append(f"{{process}}: {{json.dumps(data, sort_keys=True)[:500]}}")
+checks = [
+    ("status", "/computeruse/status", None),
+    ("process-status", "/computeruse/process-status", None),
+    ("display", "/computeruse/display/info", None),
+    ("windows", "/computeruse/display/windows", None),
+    ("a11y-tree", "/computeruse/a11y/tree", {{"scope": "focused", "maxDepth": 1}}),
+]
 
-if unhealthy:
-    print("Computer Use process healthcheck failed:", file=sys.stderr)
-    print("\\n".join(unhealthy), file=sys.stderr)
-    sys.exit(1)
+for name, path, query in checks:
+    payload = request_json(path, query)
+    (root / f"{{name}}.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+
+screenshot = request_json("/computeruse/screenshot", {{"showCursor": "true"}})
+(root / "screenshot.json").write_text(
+    json.dumps(screenshot, indent=2, sort_keys=True),
+    encoding="utf-8",
+)
+raw = screenshot.get("screenshot")
+if not isinstance(raw, str) or not raw:
+    raise RuntimeError("screenshot response did not include a screenshot payload")
+if raw.startswith("data:") and "," in raw:
+    raw = raw.split(",", 1)[1]
+(root / "screenshot.png").write_bytes(base64.b64decode(raw))
 PY
-cu-a11y-tree --scope focused --max-depth 1 > {q}/a11y-tree.json
-cu-screenshot {q}/screenshot.png --show-cursor > {q}/screenshot.json
-test -s {q}/screenshot.png
 """
     result = app.run(command, timeout=60, extra_env=env)
     write_runtime_json(health_dir / "result.json", result.to_dict())
@@ -1435,55 +1407,13 @@ test -s {q}/screenshot.png
     output = "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
     evidence = [
         "Daytona Computer Use healthcheck failed before launching the live verification agent.",
-        "The live agent was not started because Computer Use is owned by the outer orchestrator.",
+        "The live agent was not started because Superagent owns Computer Use lifecycle.",
         f"Healthcheck artifacts: {health_dir}",
     ]
     if output:
         evidence.append(output[:2000])
     else:
         evidence.append(f"Healthcheck command exited with code {result.returncode}.")
-    return evidence
-
-
-def _daytona_computer_use_recycle(
-    app: EphemeralAppSandbox,
-    finding_dir: Path,
-    env: dict[str, str],
-    initial_healthcheck_error: list[str],
-) -> list[str] | None:
-    recycle_dir = finding_dir / "computer-use-recycle"
-    recycle_dir.mkdir(parents=True, exist_ok=True)
-    q = shlex.quote(str(recycle_dir))
-    command = f"""set -e
-command -v cu-api >/dev/null || {{ echo "missing cu-api" >&2; exit 127; }}
-set +e
-cu-api POST /stop > {q}/stop.json
-stop_rc=$?
-echo "$stop_rc" > {q}/stop.exit
-sleep 2
-cu-api POST /start > {q}/start.json
-start_rc=$?
-echo "$start_rc" > {q}/start.exit
-sleep 3
-exit "$start_rc"
-"""
-    result = app.run(command, timeout=90, extra_env=env)
-    write_runtime_json(recycle_dir / "result.json", result.to_dict())
-    if result.returncode == 0:
-        return None
-    output = "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
-    evidence = [
-        "Daytona Computer Use healthcheck failed before launching the live verification agent.",
-        "PITHOS attempted one orchestrator-owned Computer Use stop/start recycle.",
-        "The live agent was not started because Computer Use remained owned by the outer orchestrator.",
-        f"Recycle artifacts: {recycle_dir}",
-        "Initial healthcheck failure:",
-        *initial_healthcheck_error,
-    ]
-    if output:
-        evidence.append(output[:2000])
-    else:
-        evidence.append(f"Recycle command exited with code {result.returncode}.")
     return evidence
 
 
@@ -1497,6 +1427,16 @@ def _profile_computer_use_mode(profile: AppRuntimeProfile) -> str:
 def _live_agent_tools(computer_use: str) -> list[str]:
     normalize_computer_use_mode(computer_use)
     return ["read", "bash"]
+
+
+def _live_agent_skill_paths(computer_use: str) -> list[str]:
+    if normalize_computer_use_mode(computer_use) != COMPUTER_USE_DAYTONA:
+        return []
+    return [str(_daytona_computer_use_skill_path())]
+
+
+def _daytona_computer_use_skill_path() -> Path:
+    return Path(__file__).resolve().parent / "skills" / "daytona-computer-use"
 
 
 def _live_agent_message_guard(computer_use: str) -> Callable[[dict], str | None] | None:
@@ -1515,45 +1455,35 @@ def _live_agent_daytona_prompt(profile: AppRuntimeProfile) -> str:
     if _profile_computer_use_mode(profile) != COMPUTER_USE_DAYTONA:
         return ""
     return """\
-## Mandatory Daytona Desktop Verification
+## Mandatory Daytona Desktop Verification Skill
 
 Verify this finding the way a Cursor agent verifies a feature: use the computer, open visible tools,
 interact with the live software, and produce screenshot-backed evidence.
 
-Superagent has already installed the `cu-*` computer-use primitives in this Daytona sandbox. Use those
-commands directly from bash; do not create wrappers, call a Daytona API yourself, or start a nested
-desktop.
+PITHOS loaded the `daytona-computer-use` skill for this run. Read and follow that skill before any
+desktop, browser UI, screenshot, accessibility, mouse, keyboard, window, display, or recording work.
 
-Every desktop, display, window, mouse, keyboard, screenshot, accessibility, VNC, X11, Daytona, and
-Computer Use infrastructure operation must go through a `cu-*` command. Do not kill, restart,
-replace, or repair Daytona computer-use infrastructure. In particular, do not kill
-`/usr/local/lib/daytona-computer-use`, `/usr/local/bin/daytona`, or PID 1, and do not run
-`/usr/local/bin/daytona`. If a `cu-*` command returns `connection is shut down`, stop computer-use
-attempts and mark runtime verification blocked due to Daytona computer-use infrastructure failure.
+Superagent has already started Daytona Computer Use and enabled recordings. Use the local Daytona
+Toolbox Computer Use API at `http://127.0.0.1:2280`; do not use `cu-*` shim commands.
 
 Required workflow:
 
-1. Start with computer visibility:
-
-```bash
-cu-info && cu-screenshot /work/artifacts/agent-initial-screenshot.png --show-cursor
-```
-
+1. Start with Computer Use API visibility: call `/computeruse/status`, `/computeruse/display/info`,
+   `/computeruse/display/windows`, `/computeruse/a11y/tree`, and `/computeruse/screenshot`, writing
+   JSON and decoded screenshot artifacts under `/work/artifacts`.
 2. Use normal `read` and `bash` tools when needed to understand or set up the project, but do not
    accept or reject the finding from source review, typechecking, unit tests, or headless scripts alone.
-3. Open and use desktop-visible tools for verification:
+3. Open and use desktop-visible software through the API workflow in the skill:
    - For web/app behavior, start the app if needed, open a browser to the local URL, click/type through
      the vulnerable or protected flow, and capture before/after screenshots.
    - For terminal-only behavior, open or focus a visible terminal, run the relevant command flow there,
      and capture screenshots of the terminal evidence.
-   - Use `cu-click`, `cu-right-click`, `cu-double-click`, `cu-type`, `cu-key`, `cu-hotkey`,
-     `cu-scroll`, `cu-drag`, `cu-position`, `cu-windows`, `cu-a11y-*`, and screenshots as needed.
 4. Inspect screenshot image artifacts directly when the configured Pi model supports image inputs
    (for example GPT-5.5). If image inspection is unavailable or ambiguous, fall back to textual
-   evidence from `cu-a11y-tree`, browser/DOM output, terminal logs, and app responses instead of
-   claiming that screenshots cannot be used.
-5. The final verdict must cite the `cu-*` commands, screenshots, image/text observations, and visible
-   desktop observations that
+   evidence from `/computeruse/a11y/tree`, browser/DOM output, terminal logs, and app responses
+   instead of claiming that screenshots cannot be used.
+5. The final verdict must cite the Computer Use API calls, screenshots, image/text observations, and
+   visible desktop observations that
    confirm, disprove, or block the finding. A verdict based only on `read`, `grep`, package install,
    build, test, or a reproduction script is invalid for Daytona computer-use verification.
 
@@ -1575,9 +1505,9 @@ def _daytona_computer_use_policy(result) -> list[str]:
                 continue
             args = block.get("arguments")
             command = args.get("command") if isinstance(args, dict) else ""
-            if _bash_command_uses_daytona(str(command)):
+            if _bash_command_uses_daytona_api(str(command)):
                 return []
-    return ["no cu-* computer-use command was run"]
+    return ["no Daytona Toolbox Computer Use API call was run"]
 
 
 def _daytona_message_guard(msg: dict) -> str | None:
@@ -1594,7 +1524,7 @@ def _daytona_message_guard(msg: dict) -> str | None:
                 return f"Daytona computer-use guard blocked bash command: {reason}"
     if role == "toolResult" and _message_contains_text(msg, "connection is shut down"):
         return (
-            "Daytona computer-use infrastructure unavailable: cu-* returned "
+            "Daytona computer-use infrastructure unavailable: Toolbox API returned "
             "`connection is shut down`"
         )
     return None
@@ -1605,15 +1535,17 @@ def _blocked_daytona_bash_command_reason(command: str) -> str | None:
     for segment in _daytona_bash_segments(normalized):
         command_name = _daytona_segment_command_name(segment)
         if command_name.startswith("cu-"):
-            continue
+            return "attempted to use removed cu-* shim commands instead of the Toolbox API"
+        if _segment_calls_forbidden_daytona_api(segment):
+            return "attempted to call forbidden Daytona Computer Use lifecycle endpoint"
         if _segment_references_daytona_port(segment):
             return "attempted to probe Daytona desktop or computer-use ports directly"
         if "/usr/local/bin/daytona" in segment:
-            return "attempted to access /usr/local/bin/daytona outside cu-* commands"
+            return "attempted to access /usr/local/bin/daytona outside the Toolbox API"
         if "/usr/local/lib/daytona-computer-use" in segment:
-            return "attempted to access /usr/local/lib/daytona-computer-use outside cu-* commands"
+            return "attempted to access /usr/local/lib/daytona-computer-use outside the Toolbox API"
         if _segment_runs_daytona_desktop_tool(segment, command_name):
-            return "attempted to access Daytona desktop infrastructure outside cu-* commands"
+            return "attempted to access Daytona desktop infrastructure outside the Toolbox API"
         if _segment_kills_daytona_infra(segment, command_name):
             return "attempted to kill Daytona computer-use processes"
         if _segment_kills_pid_one(segment, command_name):
@@ -1655,6 +1587,8 @@ def _daytona_segment_command_name(segment: str) -> str:
 def _segment_references_daytona_port(segment: str) -> bool:
     if re.search(r"/dev/tcp/(?:127\.0\.0\.1|localhost)/(?:5900|5901|6080|22221|2280)\b", segment):
         return True
+    if _segment_calls_safe_daytona_api(segment):
+        return False
     return bool(
         re.search(
             r"\b(?:nc|netcat|telnet|curl|lsof|ss|netstat)\b[^\n;&|]*"
@@ -1662,6 +1596,28 @@ def _segment_references_daytona_port(segment: str) -> bool:
             segment,
         )
     )
+
+
+def _segment_calls_safe_daytona_api(segment: str) -> bool:
+    return _segment_calls_daytona_api_path(segment, DAYTONA_SAFE_API_PATHS)
+
+
+def _segment_calls_forbidden_daytona_api(segment: str) -> bool:
+    return _segment_calls_daytona_api_path(segment, DAYTONA_FORBIDDEN_API_PATHS)
+
+
+def _segment_calls_daytona_api_path(segment: str, paths: tuple[str, ...]) -> bool:
+    for path in paths:
+        if _daytona_api_path_pattern(path).search(segment):
+            return True
+    return False
+
+
+def _daytona_api_path_pattern(path: str) -> re.Pattern[str]:
+    pattern = re.escape(path)
+    pattern = pattern.replace(re.escape("{processName}"), r"[^/?#\s]+")
+    pattern = pattern.replace(re.escape("{id}"), r"[^/?#\s]+")
+    return re.compile(pattern)
 
 
 def _segment_runs_daytona_desktop_tool(segment: str, command_name: str) -> bool:
@@ -1730,13 +1686,10 @@ def _daytona_guard_error(result) -> str | None:
     return None
 
 
-def _bash_command_uses_daytona(command: str) -> bool:
-    for segment in re.split(r"\s*(?:&&|\|\||;|\n)\s*", command):
-        segment = segment.strip()
-        if not segment:
-            continue
-        token = segment.split()[0]
-        if Path(token).name in DAYTONA_COMMANDS:
+def _bash_command_uses_daytona_api(command: str) -> bool:
+    normalized = _normalize_daytona_command_text(command)
+    for segment in _daytona_bash_segments(normalized):
+        if _segment_calls_safe_daytona_api(segment):
             return True
     return False
 
@@ -1816,34 +1769,35 @@ Hard requirements:
         prompt
         + """
 Daytona Computer Use:
-- The outer Superagent Daytona sandbox has already started Daytona Computer Use and installed the
-  `cu-*` primitives in PATH for this live agent.
-- Do not create `cu-*` wrappers, call Daytona APIs directly, start Xvfb, start XFCE, start x11vnc,
-  start noVNC, or create a nested Daytona sandbox yourself.
+- The outer Superagent Daytona sandbox has already started Daytona Computer Use and enabled
+  recordings for this live agent.
+- PITHOS loaded the `daytona-computer-use` skill. Use that skill's Daytona Toolbox API workflow for
+  desktop, browser UI, screenshots, accessibility, mouse, keyboard, window, display, and recording
+  evidence.
+- Do not use `cu-*` shim commands, create wrappers, start Xvfb, start XFCE, start x11vnc, start
+  noVNC, or create a nested Daytona sandbox yourself.
 - Do not kill `/usr/local/lib/daytona-computer-use`, `/usr/local/bin/daytona`, or PID 1. Do not run
   `/usr/local/bin/daytona`, and do not restart Xvfb, x11vnc, noVNC, xfce, Daytona services, or
   Daytona Computer Use.
 - Do not use raw VNC, X11, window-manager, display, or Daytona infrastructure commands directly.
-  Desktop/computer-use control and diagnostics must use `cu-*` commands only.
-- Use the Superagent-provided bash commands to control the existing desktop:
-  `cu-info`, `cu-status`, `cu-display`, `cu-windows`, `cu-position`, `cu-screenshot`,
-  `cu-screenshot-region`, `cu-screenshot-compressed`, `cu-click`, `cu-right-click`,
-  `cu-double-click`, `cu-move`, `cu-type`, `cu-key`, `cu-hotkey`, `cu-scroll`, `cu-drag`,
-  `cu-a11y-*`, `cu-recording-*`, and `cu-api`.
+  Desktop/computer-use control and diagnostics must use the local Toolbox API only.
 - You may use normal read/bash tools to understand or set up the project, but every Daytona verdict
   must be verified through visible desktop interaction: browser flows, terminal flows, screenshots,
-  accessibility tree evidence, or other `cu-*` observations.
-- Your first computer-use bash actions should run `cu-info` and `cu-screenshot`.
+  accessibility tree evidence, or other Toolbox API observations.
+- Your first computer-use bash actions should call `/computeruse/status` and
+  `/computeruse/screenshot`.
 - Open/use browser or terminal windows as needed, like a Cursor agent verifying a feature in its VM.
 - Take another screenshot after desktop/UI actions. If your configured Pi model supports image inputs
   such as GPT-5.5, inspect the screenshot image directly; otherwise corroborate the screenshot with
-  `cu-a11y-tree`, DOM output, terminal output, logs, or other textual UI evidence.
-- Include the `cu-*` commands you ran and their artifact paths in the final runtime verdict evidence.
+  `/computeruse/a11y/tree`, DOM output, terminal output, logs, or other textual UI evidence.
+- Include the Toolbox API endpoints you called and their artifact paths in the final runtime verdict
+  evidence.
 - Treat coordinates as screenshot/API-space coordinates when display scaling is reported.
-- If any `cu-*` command returns `connection is shut down`, stop using computer-use commands and emit a
-  blocked verdict with evidence that Daytona computer-use infrastructure is unavailable.
-- If UI actions do not affect the expected screen, use `cu-info`, `cu-display`, `cu-windows`,
-  `cu-process-status`, and `cu-a11y-tree` diagnostics before trying more actions.
+- If any Toolbox API call returns `connection is shut down`, stop using Computer Use and emit a
+  blocked verdict with evidence that Daytona Computer Use infrastructure is unavailable.
+- If UI actions do not affect the expected screen, use `/computeruse/status`,
+  `/computeruse/display/info`, `/computeruse/display/windows`, `/computeruse/process-status`, and
+  `/computeruse/a11y/tree` diagnostics before trying more actions.
 """
     )
 
