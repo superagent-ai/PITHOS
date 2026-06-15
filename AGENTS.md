@@ -158,8 +158,8 @@ When Daytona computer use is requested, enforce all of the following behavior:
   attempts and emit a blocked verdict for Daytona computer-use infrastructure failure. Do not let it
   try to recover by killing `/usr/local/lib/daytona-computer-use`, killing `/usr/local/bin/daytona`,
   killing PID 1, running `/usr/local/bin/daytona`, or restarting Xvfb, x11vnc, noVNC, xfce, Daytona
-  services, or Computer Use. This must be enforced by the live-agent message guard, not only by prompt
-  wording.
+  services, or Computer Use. Keep this as live-agent skill and prompt guidance; do not reintroduce a
+  PITHOS message guard for Daytona command output.
 - Route findings that need browser, desktop, terminal UI, OAuth/device flow, or visual interaction
   through the live-agent path when Daytona computer use is requested. Deterministic source-oracle
   plugins may still run for purely static/source-verifiable findings, but they must not be presented as

@@ -108,15 +108,13 @@ skill documents `http://127.0.0.1:2280/computeruse/...` endpoints for status,
 display/window inspection, screenshots, mouse/keyboard control, accessibility,
 and recordings. PITHOS does not start Daytona, Xvfb, XFCE, x11vnc, or noVNC,
 and it does not create wrappers, run `/usr/local/bin/daytona`, kill Daytona
-processes, or restart desktop/computer-use services. It hard-blocks live-agent
-bash attempts to kill Daytona processes, run Daytona binaries, use raw VNC/X11
-tools, call stop/start/restart Computer Use endpoints, or continue after the
-Toolbox API reports `connection is shut down`. Normal repo/app commands are
-still allowed, but desktop evidence must come from the Toolbox API. Multimodal
-Pi models such as GPT-5.5 can inspect saved screenshot artifacts directly;
-agents should fall back to textual UI evidence such as `/computeruse/a11y/tree`,
-DOM output, terminal logs, and app responses when image inspection is
-unavailable or ambiguous.
+processes, or restart desktop/computer-use services. The skill tells live agents
+to avoid Daytona lifecycle operations, raw VNC/X11 tools, and stop/start/restart
+Computer Use endpoints. Normal repo/app commands are still allowed, but desktop
+evidence must come from the Toolbox API. Multimodal Pi models such as GPT-5.5
+can inspect saved screenshot artifacts directly; agents should fall back to
+textual UI evidence such as `/computeruse/a11y/tree`, DOM output, terminal logs,
+and app responses when image inspection is unavailable or ambiguous.
 
 If setup is incomplete, PITHOS writes `verify/RUNTIME-SETUP.md` with the missing
 env vars, personas, mocks, or profile fields. Live verification does not load

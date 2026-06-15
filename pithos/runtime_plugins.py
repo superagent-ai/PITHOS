@@ -12,12 +12,11 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import shlex
 import shutil
 import time
 import urllib.request
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Protocol
 
 from . import agent_image, docker_ops, sandbox as agent_sandbox
 from .agent import parse_xml_tag, run_agent, run_agent_process
@@ -25,7 +24,6 @@ from .computer_use import (
     COMPUTER_USE_DAYTONA,
     COMPUTER_USE_ENV,
     COMPUTER_USE_NONE,
-    DAYTONA_FORBIDDEN_API_PATHS,
     DAYTONA_SAFE_API_PATHS,
     VERIFIER_MODEL_ENV,
     VERIFIER_PROVIDER_ENV,
@@ -976,7 +974,6 @@ class LiveAgentVerifier:
                             artifacts_path=finding_dir,
                         ),
                         skill_paths=_live_agent_skill_paths(computer_use_mode),
-                        message_guard=_live_agent_message_guard(computer_use_mode),
                         event_sink=getattr(self, "event_sink", NULL_EVENT_SINK),
                     )
                 )
@@ -1015,7 +1012,6 @@ class LiveAgentVerifier:
                         tools=_live_agent_tools(computer_use_mode),
                         system_prompt=_live_agent_system_prompt(computer_use_mode),
                         skill_paths=_live_agent_skill_paths(computer_use_mode),
-                        message_guard=_live_agent_message_guard(computer_use_mode),
                         event_sink=getattr(self, "event_sink", NULL_EVENT_SINK),
                     )
                 )
@@ -1037,20 +1033,6 @@ class LiveAgentVerifier:
         )
         verdict_data = _extract_verdict_payload(output)
         if not verdict_data:
-            if _profile_computer_use_mode(self.profile) == COMPUTER_USE_DAYTONA and (
-                daytona_guard_error := _daytona_guard_error(result)
-            ):
-                return RuntimeVerdict(
-                    finding_id=finding.id,
-                    title=finding.title,
-                    plugin=self.name,
-                    status=RUNTIME_BLOCKED,
-                    confidence="low",
-                    evidence=[daytona_guard_error],
-                    error=daytona_guard_error,
-                    artifacts={"transcript": str(finding_dir / "live-agent-transcript.jsonl")},
-                    plan=plan.to_dict(),
-                )
             return RuntimeVerdict(
                 finding_id=finding.id,
                 title=finding.title,
@@ -1337,12 +1319,6 @@ def _daytona_computer_use_skill_path() -> Path:
     return Path(__file__).resolve().parent / "skills" / "daytona-computer-use"
 
 
-def _live_agent_message_guard(computer_use: str) -> Callable[[dict], str | None] | None:
-    if normalize_computer_use_mode(computer_use) != COMPUTER_USE_DAYTONA:
-        return None
-    return _daytona_message_guard
-
-
 def _localize_live_agent_paths(text: str, *, repo_path: Path, artifacts_path: Path) -> str:
     return text.replace("/work/repo", str(repo_path)).replace(
         "/work/artifacts", str(artifacts_path)
@@ -1408,49 +1384,6 @@ def _daytona_computer_use_policy(result) -> list[str]:
     return ["no Daytona Toolbox Computer Use API call was run"]
 
 
-def _daytona_message_guard(msg: dict) -> str | None:
-    role = msg.get("role")
-    if role == "assistant":
-        for block in msg.get("content", []) or []:
-            if not isinstance(block, dict) or block.get("type") != "toolCall":
-                continue
-            if block.get("name") != "bash":
-                continue
-            args = block.get("arguments")
-            command = args.get("command") if isinstance(args, dict) else ""
-            if reason := _blocked_daytona_bash_command_reason(str(command)):
-                return f"Daytona computer-use guard blocked bash command: {reason}"
-    if role == "toolResult" and _message_contains_text(msg, "connection is shut down"):
-        return (
-            "Daytona computer-use infrastructure unavailable: Toolbox API returned "
-            "`connection is shut down`"
-        )
-    return None
-
-
-def _blocked_daytona_bash_command_reason(command: str) -> str | None:
-    normalized = _normalize_daytona_command_text(command)
-    for segment in _daytona_bash_segments(normalized):
-        command_name = _daytona_segment_command_name(segment)
-        if command_name.startswith("cu-"):
-            return "attempted to use removed cu-* shim commands instead of the Toolbox API"
-        if _segment_calls_forbidden_daytona_api(segment):
-            return "attempted to call forbidden Daytona Computer Use lifecycle endpoint"
-        if _segment_references_daytona_port(segment):
-            return "attempted to probe Daytona desktop or computer-use ports directly"
-        if "/usr/local/bin/daytona" in segment:
-            return "attempted to access /usr/local/bin/daytona outside the Toolbox API"
-        if "/usr/local/lib/daytona-computer-use" in segment:
-            return "attempted to access /usr/local/lib/daytona-computer-use outside the Toolbox API"
-        if _segment_runs_daytona_desktop_tool(segment, command_name):
-            return "attempted to access Daytona desktop infrastructure outside the Toolbox API"
-        if _segment_kills_daytona_infra(segment, command_name):
-            return "attempted to kill Daytona computer-use processes"
-        if _segment_kills_pid_one(segment, command_name):
-            return "attempted to kill PID 1"
-    return None
-
-
 def _normalize_daytona_command_text(command: str) -> str:
     for dash in ("\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2212"):
         command = command.replace(dash, "-")
@@ -1465,43 +1398,8 @@ def _daytona_bash_segments(command: str) -> list[str]:
     ]
 
 
-def _daytona_segment_command_name(segment: str) -> str:
-    try:
-        tokens = shlex.split(segment)
-    except ValueError:
-        tokens = segment.split()
-    idx = 0
-    while idx < len(tokens) and re.match(r"^[a-z_][a-z0-9_]*=", tokens[idx]):
-        idx += 1
-    while idx < len(tokens) and Path(tokens[idx]).name in {"sudo", "env", "command"}:
-        idx += 1
-        while idx < len(tokens) and re.match(r"^[a-z_][a-z0-9_]*=", tokens[idx]):
-            idx += 1
-    if idx >= len(tokens):
-        return ""
-    return Path(tokens[idx]).name
-
-
-def _segment_references_daytona_port(segment: str) -> bool:
-    if re.search(r"/dev/tcp/(?:127\.0\.0\.1|localhost)/(?:5900|5901|6080|22221|2280)\b", segment):
-        return True
-    if _segment_calls_safe_daytona_api(segment):
-        return False
-    return bool(
-        re.search(
-            r"\b(?:nc|netcat|telnet|curl|lsof|ss|netstat)\b[^\n;&|]*"
-            r"(?:127\.0\.0\.1|localhost|:)(?:\s+|:)?(?:5900|5901|6080|22221|2280)\b",
-            segment,
-        )
-    )
-
-
 def _segment_calls_safe_daytona_api(segment: str) -> bool:
     return _segment_calls_daytona_api_path(segment, DAYTONA_SAFE_API_PATHS)
-
-
-def _segment_calls_forbidden_daytona_api(segment: str) -> bool:
-    return _segment_calls_daytona_api_path(segment, DAYTONA_FORBIDDEN_API_PATHS)
 
 
 def _segment_calls_daytona_api_path(segment: str, paths: tuple[str, ...]) -> bool:
@@ -1516,72 +1414,6 @@ def _daytona_api_path_pattern(path: str) -> re.Pattern[str]:
     pattern = pattern.replace(re.escape("{processName}"), r"[^/?#\s]+")
     pattern = pattern.replace(re.escape("{id}"), r"[^/?#\s]+")
     return re.compile(pattern)
-
-
-def _segment_runs_daytona_desktop_tool(segment: str, command_name: str) -> bool:
-    desktop_tools = {
-        "vncdo",
-        "vncdotool",
-        "x11vnc",
-        "xvfb",
-        "xvfb-run",
-        "novnc",
-        "xdotool",
-        "xwininfo",
-        "xprop",
-        "wmctrl",
-        "xdpyinfo",
-    }
-    if command_name in desktop_tools:
-        return True
-    return bool(
-        command_name in {"bash", "sh", "timeout", "python", "python3", "node", "npx"}
-        and re.search(
-            r"\b(?:" + "|".join(re.escape(tool) for tool in desktop_tools) + r")\b", segment
-        )
-    )
-
-
-def _segment_kills_daytona_infra(segment: str, command_name: str) -> bool:
-    if command_name in {"kill", "pkill", "killall"}:
-        return bool(re.search(r"\bdaytona(?:-computer-use)?\b", segment))
-    return bool(
-        command_name in {"bash", "sh", "timeout"}
-        and re.search(r"\b(?:kill|pkill|killall)\b[^\n;&|]*\bdaytona(?:-computer-use)?\b", segment)
-    )
-
-
-def _segment_kills_pid_one(segment: str, command_name: str) -> bool:
-    if command_name == "kill":
-        return bool(re.search(r"\b1\b", segment))
-    return bool(
-        command_name in {"bash", "sh", "timeout"} and re.search(r"\bkill\b[^\n;&|]*\b1\b", segment)
-    )
-
-
-def _message_contains_text(msg: dict, needle: str) -> bool:
-    content = msg.get("content")
-    if isinstance(content, str):
-        return needle.lower() in content.lower()
-    if isinstance(content, list):
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            text = block.get("text")
-            if isinstance(text, str) and needle.lower() in text.lower():
-                return True
-    return False
-
-
-def _daytona_guard_error(result) -> str | None:
-    error = getattr(result, "error", None)
-    if not isinstance(error, str):
-        return None
-    if error.startswith("Daytona computer-use guard blocked"):
-        return error
-    if error.startswith("Daytona computer-use infrastructure unavailable"):
-        return error
-    return None
 
 
 def _bash_command_uses_daytona_api(command: str) -> bool:

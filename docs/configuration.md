@@ -174,9 +174,8 @@ inspect saved screenshot artifacts directly; when image inspection is
 unavailable or ambiguous, agents should corroborate with textual UI evidence
 such as `/computeruse/a11y/tree`, DOM output, terminal logs, and app responses.
 PITHOS strips Daytona/Superagent sandbox-creation credentials from the
-live-agent environment so the agent can use only the existing local API. PITHOS
-also hard-blocks live-agent bash attempts to kill Daytona processes, run Daytona
-binaries, use raw VNC/X11 tools, call Computer Use stop/start/restart endpoints,
-or continue after the Toolbox API reports `connection is shut down`; those runs
-are marked blocked because the Daytona computer-use infrastructure is
-unavailable.
+live-agent environment so the agent can use only the existing local API. The
+bundled skill tells live agents to avoid killing Daytona processes, running
+Daytona binaries, using raw VNC/X11 tools, calling Computer Use
+stop/start/restart endpoints, or continuing after the Toolbox API reports
+`connection is shut down`.
