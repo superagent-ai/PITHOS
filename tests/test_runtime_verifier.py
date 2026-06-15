@@ -1073,7 +1073,9 @@ def test_daytona_computer_use_recycle_uses_cu_api(tmp_path):
     assert (tmp_path / "computer-use-recycle" / "result.json").exists()
 
 
-def test_daytona_computer_use_stops_after_confirmed_live_agent_finding(tmp_path, monkeypatch):
+def test_daytona_computer_use_continues_after_confirmed_live_agent_finding(
+    tmp_path, monkeypatch
+):
     repo = tmp_path / "app"
     repo.mkdir()
     profile = repo / ".pithos" / "runtime.yaml"
@@ -1124,9 +1126,10 @@ environment:
     async def fake_run_agent_process(prompt, **kwargs):
         nonlocal calls
         calls += 1
+        status = "confirmed_runtime" if calls == 1 else "not_reproduced"
         payload = json.dumps(
             {
-                "status": "confirmed_runtime",
+                "status": status,
                 "confidence": "high",
                 "evidence": ["ran cu-info and cu-screenshot before verification"],
             }
@@ -1171,11 +1174,12 @@ environment:
     )
     summary = json.loads((results / "runtime" / "runtime-summary.json").read_text())
 
-    assert calls == 1
+    assert calls == 2
     assert result.status == "runtime_findings_confirmed"
-    assert [v.finding_id for v in result.verdicts] == ["F001"]
-    assert summary["counts"]["total"] == 1
-    assert not (results / "runtime" / "F002" / "verdict.json").exists()
+    assert [v.finding_id for v in result.verdicts] == ["F001", "F002"]
+    assert [v.status for v in result.verdicts] == ["confirmed_runtime", "not_reproduced"]
+    assert summary["counts"]["total"] == 2
+    assert (results / "runtime" / "F002" / "verdict.json").exists()
 
 
 def test_daytona_computer_use_blocks_live_agent_without_cu_evidence(tmp_path, monkeypatch):
