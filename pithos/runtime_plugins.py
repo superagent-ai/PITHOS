@@ -960,21 +960,56 @@ class LiveAgentVerifier:
                         local_env,
                     )
                     if healthcheck_error:
-                        return RuntimeVerdict(
-                            finding_id=finding.id,
-                            title=finding.title,
-                            plugin=self.name,
-                            status=RUNTIME_BLOCKED,
-                            confidence="low",
-                            evidence=healthcheck_error,
-                            error="computer_use_infra_unhealthy",
-                            artifacts={
-                                "computer_use_healthcheck": str(
-                                    finding_dir / "computer-use-healthcheck"
-                                )
-                            },
-                            plan=plan.to_dict(),
+                        initial_healthcheck_error = healthcheck_error
+                        recycle_error = _daytona_computer_use_recycle(
+                            app,
+                            finding_dir,
+                            local_env,
+                            initial_healthcheck_error,
                         )
+                        if not recycle_error:
+                            post_recycle_healthcheck_error = _daytona_computer_use_healthcheck(
+                                app,
+                                finding_dir,
+                                local_env,
+                                artifact_name="computer-use-healthcheck-after-recycle",
+                            )
+                            healthcheck_error = (
+                                [
+                                    "Daytona Computer Use remained unhealthy after one "
+                                    "orchestrator-owned recycle.",
+                                    "Initial healthcheck failure:",
+                                    *initial_healthcheck_error,
+                                    "Post-recycle healthcheck failure:",
+                                    *post_recycle_healthcheck_error,
+                                ]
+                                if post_recycle_healthcheck_error
+                                else None
+                            )
+                        if recycle_error or healthcheck_error:
+                            evidence = recycle_error or healthcheck_error
+                            return RuntimeVerdict(
+                                finding_id=finding.id,
+                                title=finding.title,
+                                plugin=self.name,
+                                status=RUNTIME_BLOCKED,
+                                confidence="low",
+                                evidence=evidence,
+                                error="computer_use_infra_unhealthy",
+                                artifacts={
+                                    "computer_use_healthcheck": str(
+                                        finding_dir / "computer-use-healthcheck"
+                                    ),
+                                    "computer_use_recycle": str(
+                                        finding_dir / "computer-use-recycle"
+                                    ),
+                                    "computer_use_healthcheck_after_recycle": str(
+                                        finding_dir
+                                        / "computer-use-healthcheck-after-recycle"
+                                    ),
+                                },
+                                plan=plan.to_dict(),
+                            )
                 result = asyncio.run(
                     run_agent_process(
                         _localize_live_agent_paths(
@@ -1338,8 +1373,10 @@ def _daytona_computer_use_healthcheck(
     app: EphemeralAppSandbox,
     finding_dir: Path,
     env: dict[str, str],
+    *,
+    artifact_name: str = "computer-use-healthcheck",
 ) -> list[str] | None:
-    health_dir = finding_dir / "computer-use-healthcheck"
+    health_dir = finding_dir / artifact_name
     health_dir.mkdir(parents=True, exist_ok=True)
     q = shlex.quote(str(health_dir))
     command = f"""set -e
@@ -1408,6 +1445,48 @@ test -s {q}/screenshot.png
     return evidence
 
 
+def _daytona_computer_use_recycle(
+    app: EphemeralAppSandbox,
+    finding_dir: Path,
+    env: dict[str, str],
+    initial_healthcheck_error: list[str],
+) -> list[str] | None:
+    recycle_dir = finding_dir / "computer-use-recycle"
+    recycle_dir.mkdir(parents=True, exist_ok=True)
+    q = shlex.quote(str(recycle_dir))
+    command = f"""set -e
+command -v cu-api >/dev/null || {{ echo "missing cu-api" >&2; exit 127; }}
+set +e
+cu-api POST /stop > {q}/stop.json
+stop_rc=$?
+echo "$stop_rc" > {q}/stop.exit
+sleep 2
+cu-api POST /start > {q}/start.json
+start_rc=$?
+echo "$start_rc" > {q}/start.exit
+sleep 3
+exit "$start_rc"
+"""
+    result = app.run(command, timeout=90, extra_env=env)
+    write_runtime_json(recycle_dir / "result.json", result.to_dict())
+    if result.returncode == 0:
+        return None
+    output = "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
+    evidence = [
+        "Daytona Computer Use healthcheck failed before launching the live verification agent.",
+        "PITHOS attempted one orchestrator-owned Computer Use stop/start recycle.",
+        "The live agent was not started because Computer Use remained owned by the outer orchestrator.",
+        f"Recycle artifacts: {recycle_dir}",
+        "Initial healthcheck failure:",
+        *initial_healthcheck_error,
+    ]
+    if output:
+        evidence.append(output[:2000])
+    else:
+        evidence.append(f"Recycle command exited with code {result.returncode}.")
+    return evidence
+
+
 def _profile_computer_use_mode(profile: AppRuntimeProfile) -> str:
     try:
         return normalize_computer_use_mode(str(profile.verification.get("computer_use") or "none"))
@@ -1470,7 +1549,7 @@ cu-info && cu-screenshot /work/artifacts/agent-initial-screenshot.png --show-cur
    - Use `cu-click`, `cu-right-click`, `cu-double-click`, `cu-type`, `cu-key`, `cu-hotkey`,
      `cu-scroll`, `cu-drag`, `cu-position`, `cu-windows`, `cu-a11y-*`, and screenshots as needed.
 4. Inspect screenshot image artifacts directly when the configured Pi model supports image inputs
-   (for example Kimi K2.6). If image inspection is unavailable or ambiguous, fall back to textual
+   (for example GPT-5.5). If image inspection is unavailable or ambiguous, fall back to textual
    evidence from `cu-a11y-tree`, browser/DOM output, terminal logs, and app responses instead of
    claiming that screenshots cannot be used.
 5. The final verdict must cite the `cu-*` commands, screenshots, image/text observations, and visible
@@ -1757,7 +1836,7 @@ Daytona Computer Use:
 - Your first computer-use bash actions should run `cu-info` and `cu-screenshot`.
 - Open/use browser or terminal windows as needed, like a Cursor agent verifying a feature in its VM.
 - Take another screenshot after desktop/UI actions. If your configured Pi model supports image inputs
-  such as Kimi K2.6, inspect the screenshot image directly; otherwise corroborate the screenshot with
+  such as GPT-5.5, inspect the screenshot image directly; otherwise corroborate the screenshot with
   `cu-a11y-tree`, DOM output, terminal output, logs, or other textual UI evidence.
 - Include the `cu-*` commands you ran and their artifact paths in the final runtime verdict evidence.
 - Treat coordinates as screenshot/API-space coordinates when display scaling is reported.

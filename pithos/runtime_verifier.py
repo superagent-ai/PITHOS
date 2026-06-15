@@ -197,6 +197,18 @@ def run_verify_repo(
             },
             stage=finding_stage,
         )
+        if _should_stop_after_daytona_live_confirmation(profile, plugin.name, verdict):
+            event_sink.emit(
+                "runtime_verification_finished",
+                {
+                    "finding_id": finding.id,
+                    "plugin": plugin.name,
+                    "status": verdict.status,
+                    "reason": "daytona_live_confirmation_obtained",
+                },
+                stage="runtime",
+            )
+            break
 
     elapsed = time.time() - start
     summary = {
@@ -501,6 +513,19 @@ def _summary_status(verdicts: list[RuntimeVerdict], *, execute_app: bool) -> str
     if any(v.status in {"blocked", "inconclusive_runtime"} for v in verdicts):
         return "completed_with_unverified"
     return "completed"
+
+
+def _should_stop_after_daytona_live_confirmation(
+    profile: AppRuntimeProfile,
+    plugin_name: str,
+    verdict: RuntimeVerdict,
+) -> bool:
+    return (
+        plugin_name == "live_agent"
+        and verdict.status == "confirmed_runtime"
+        and normalize_computer_use_mode(str(profile.verification.get("computer_use") or "none"))
+        == COMPUTER_USE_DAYTONA
+    )
 
 
 def _environment_preflight(

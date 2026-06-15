@@ -723,7 +723,7 @@ environment:
         assert "Open and use desktop-visible tools for verification" in prompt
         assert "open a browser to the local URL" in prompt
         assert "visible terminal" in prompt
-        assert "Kimi K2.6" in prompt
+        assert "GPT-5.5" in prompt
         assert "cu-a11y-tree" in prompt
         assert "Do not kill" in prompt
         assert "/usr/local/lib/daytona-computer-use" in prompt
@@ -738,7 +738,7 @@ environment:
         assert "cu-screenshot" in kwargs["system_prompt"]
         assert "Do not create `cu-*` wrappers" in kwargs["system_prompt"]
         assert "must use `cu-*` commands only" in kwargs["system_prompt"]
-        assert "Kimi K2.6" in kwargs["system_prompt"]
+        assert "GPT-5.5" in kwargs["system_prompt"]
         assert "cu-a11y-tree" in kwargs["system_prompt"]
         assert "Do not kill `/usr/local/lib/daytona-computer-use`" in kwargs["system_prompt"]
         assert "Do not run" in kwargs["system_prompt"]
@@ -915,6 +915,14 @@ environment:
         ],
     )
     monkeypatch.setattr(
+        runtime_plugins,
+        "_daytona_computer_use_recycle",
+        lambda app, finding_dir, env, initial_error: [
+            "PITHOS attempted one orchestrator-owned Computer Use stop/start recycle.",
+            "VNC server is not started",
+        ],
+    )
+    monkeypatch.setattr(
         runtime_plugins.docker_ops,
         "run",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker was called")),
@@ -932,6 +940,242 @@ environment:
     assert result.verdicts[0].status == "blocked"
     assert result.verdicts[0].error == "computer_use_infra_unhealthy"
     assert any("VNC server is not started" in item for item in result.verdicts[0].evidence)
+
+
+def test_daytona_computer_use_recycles_before_live_agent(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    profile = repo / ".pithos" / "runtime.yaml"
+    profile.parent.mkdir()
+    profile.write_text(
+        """
+verification:
+  execute_app: true
+environment:
+  sandbox: local
+""",
+        encoding="utf-8",
+    )
+    results = tmp_path / "results" / "app" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    (results / "VULN-FINDINGS.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "F001",
+                    "title": "Generic live authorization bypass",
+                    "category": "authorization bypass",
+                    "files": ["src/server.ts"],
+                }
+            ]
+        )
+    )
+    (results / "TRIAGE.json").write_text(
+        json.dumps({"findings": [{"id": "F001", "title": "Generic live authorization bypass"}]})
+    )
+
+    calls = {"agent": 0, "recycle": 0, "healthcheck": 0}
+
+    def fake_healthcheck(app, finding_dir, env, *, artifact_name="computer-use-healthcheck"):
+        calls["healthcheck"] += 1
+        if calls["healthcheck"] == 1:
+            return [
+                "Daytona Computer Use healthcheck failed before launching the live verification agent.",
+                "x protocol authentication refused: Maximum number of clients reached",
+            ]
+        assert artifact_name == "computer-use-healthcheck-after-recycle"
+        return None
+
+    def fake_recycle(app, finding_dir, env, initial_error):
+        calls["recycle"] += 1
+        assert "Maximum number of clients reached" in "\n".join(initial_error)
+        return None
+
+    async def fake_run_agent_process(prompt, **kwargs):
+        calls["agent"] += 1
+        payload = json.dumps(
+            {
+                "status": "not_reproduced",
+                "confidence": "high",
+                "evidence": ["ran cu-info and cu-screenshot before verification"],
+            }
+        )
+        return SimpleNamespace(
+            error=None,
+            messages=[
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "name": "bash",
+                            "arguments": {"command": "cu-info && cu-screenshot before.png"},
+                        }
+                    ],
+                }
+            ],
+            last_assistant_message=payload,
+            find_tagged_message=lambda _tag: payload,
+        )
+
+    monkeypatch.setattr(runtime_plugins, "run_agent_process", fake_run_agent_process)
+    monkeypatch.setattr(runtime_plugins, "_daytona_computer_use_healthcheck", fake_healthcheck)
+    monkeypatch.setattr(runtime_plugins, "_daytona_computer_use_recycle", fake_recycle)
+    monkeypatch.setattr(
+        runtime_plugins.docker_ops,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker was called")),
+    )
+
+    result = run_verify_repo(
+        triage_path=results,
+        execute_app=True,
+        provider="anthropic",
+        model="claude-sonnet-4-5",
+        sandbox_mode="local",
+        computer_use="daytona",
+    )
+
+    assert calls == {"agent": 1, "recycle": 1, "healthcheck": 2}
+    assert result.verdicts[0].status == "not_reproduced"
+
+
+def test_daytona_computer_use_recycle_uses_cu_api(tmp_path):
+    commands: list[str] = []
+
+    class Result:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+        def to_dict(self):
+            return {"returncode": self.returncode, "stdout": self.stdout, "stderr": self.stderr}
+
+    class App:
+        def run(self, command, *, timeout, extra_env):
+            commands.append(command)
+            assert timeout == 90
+            assert extra_env == {"PITHOS_COMPUTER_USE": "daytona"}
+            return Result()
+
+    error = runtime_plugins._daytona_computer_use_recycle(
+        App(),
+        tmp_path,
+        {"PITHOS_COMPUTER_USE": "daytona"},
+        ["initial healthcheck failed"],
+    )
+
+    assert error is None
+    assert "cu-api POST /stop" in commands[0]
+    assert "cu-api POST /start" in commands[0]
+    assert "curl" not in commands[0]
+    assert (tmp_path / "computer-use-recycle" / "result.json").exists()
+
+
+def test_daytona_computer_use_stops_after_confirmed_live_agent_finding(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    profile = repo / ".pithos" / "runtime.yaml"
+    profile.parent.mkdir()
+    profile.write_text(
+        """
+verification:
+  execute_app: true
+environment:
+  sandbox: local
+""",
+        encoding="utf-8",
+    )
+    results = tmp_path / "results" / "app" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    (results / "VULN-FINDINGS.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "F001",
+                    "title": "Generic live authorization bypass",
+                    "category": "authorization bypass",
+                    "files": ["src/server.ts"],
+                },
+                {
+                    "id": "F002",
+                    "title": "Second generic live authorization bypass",
+                    "category": "authorization bypass",
+                    "files": ["src/server.ts"],
+                },
+            ]
+        )
+    )
+    (results / "TRIAGE.json").write_text(
+        json.dumps(
+            {
+                "findings": [
+                    {"id": "F001", "title": "Generic live authorization bypass"},
+                    {"id": "F002", "title": "Second generic live authorization bypass"},
+                ]
+            }
+        )
+    )
+
+    calls = 0
+
+    async def fake_run_agent_process(prompt, **kwargs):
+        nonlocal calls
+        calls += 1
+        payload = json.dumps(
+            {
+                "status": "confirmed_runtime",
+                "confidence": "high",
+                "evidence": ["ran cu-info and cu-screenshot before verification"],
+            }
+        )
+        return SimpleNamespace(
+            error=None,
+            messages=[
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "name": "bash",
+                            "arguments": {"command": "cu-info && cu-screenshot before.png"},
+                        }
+                    ],
+                }
+            ],
+            last_assistant_message=payload,
+            find_tagged_message=lambda _tag: payload,
+        )
+
+    monkeypatch.setattr(runtime_plugins, "run_agent_process", fake_run_agent_process)
+    monkeypatch.setattr(
+        runtime_plugins,
+        "_daytona_computer_use_healthcheck",
+        lambda app, finding_dir, env: None,
+    )
+    monkeypatch.setattr(
+        runtime_plugins.docker_ops,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker was called")),
+    )
+
+    result = run_verify_repo(
+        triage_path=results,
+        execute_app=True,
+        provider="anthropic",
+        model="claude-sonnet-4-5",
+        sandbox_mode="local",
+        computer_use="daytona",
+    )
+    summary = json.loads((results / "runtime" / "runtime-summary.json").read_text())
+
+    assert calls == 1
+    assert result.status == "runtime_findings_confirmed"
+    assert [v.finding_id for v in result.verdicts] == ["F001"]
+    assert summary["counts"]["total"] == 1
+    assert not (results / "runtime" / "F002" / "verdict.json").exists()
 
 
 def test_daytona_computer_use_blocks_live_agent_without_cu_evidence(tmp_path, monkeypatch):
