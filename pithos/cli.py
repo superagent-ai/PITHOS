@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .computer_use import COMPUTER_USE_ENV, COMPUTER_USE_MODES, normalize_computer_use_mode
 from .events import event_mode_from_env, make_event_sink
 from .exec_backend import SANDBOX_MODES
 from .env_discovery import env_hint_report_from_agent_audit
@@ -166,6 +167,15 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--votes", type=int, default=DEFAULT_REPO_VOTES)
     p_run.add_argument("--max-findings", type=int, default=12)
     p_run.add_argument(
+        "--computer-use",
+        choices=COMPUTER_USE_MODES,
+        default=os.environ.get(COMPUTER_USE_ENV, "none"),
+        help=(
+            "Computer-use integration for live verification agents: none (default) "
+            "or daytona for Superagent-started Daytona Computer Use"
+        ),
+    )
+    p_run.add_argument(
         "--execute-app",
         action="store_true",
         help="Enable live verification in a disposable runtime environment",
@@ -278,6 +288,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
             f"error: invalid sandbox mode {args.sandbox_mode!r}; choose {allowed}", file=sys.stderr
         )
         return 1
+    try:
+        computer_use = normalize_computer_use_mode(args.computer_use)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
 
     pi_config_dir = sandbox.resolve_pi_config_dir(args.pi_config_dir)
     agent_env, auth_error = _resolve_agent_env(args.provider, pi_config_dir)
@@ -316,6 +331,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "advisories": args.advisories,
             "web": allow_web,
             "execute_app": args.execute_app,
+            "computer_use": computer_use,
             "results_dir": str(args.results_dir),
         },
     )
@@ -333,6 +349,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     print(f"  advisories:  {args.advisories}", file=out)
     print(f"  web:         {allow_web}", file=out)
     print(f"  live verify: {args.execute_app}", file=out)
+    print(f"  computer use:{computer_use:>7}", file=out)
     print(f"  results:     {args.results_dir}", file=out)
     print(file=out)
 
@@ -369,6 +386,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 agent_env=agent_env,
                 pi_config_dir=pi_config_dir,
                 sandbox_mode=args.sandbox_mode,
+                computer_use=computer_use,
                 env_audit_report=env_audit_report,
                 event_sink=event_sink,
             )
@@ -402,6 +420,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             agent_env=agent_env,
             pi_config_dir=pi_config_dir,
             sandbox_mode=args.sandbox_mode,
+            computer_use=computer_use,
             preflight_result=runtime_preflight,
             env_audit_report=env_audit_report,
             event_sink=event_sink,

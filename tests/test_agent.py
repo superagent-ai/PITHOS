@@ -69,7 +69,10 @@ def test_run_agent_process_emits_pi_and_tool_events(tmp_path, monkeypatch):
         {"type": "agent_end", "status": "ok"},
     ]
 
+    captured = {}
+
     async def fake_create_subprocess_exec(*args, **kwargs):
+        captured["args"] = args
         return FakeProcess(events)
 
     monkeypatch.setattr(agent.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
@@ -97,3 +100,91 @@ def test_run_agent_process_emits_pi_and_tool_events(tmp_path, monkeypatch):
     assert any(event["type"] == "agent_tool_call" for event in emitted)
     assert any(event["type"] == "agent_tool_result" for event in emitted)
     assert all(event["stage"] == "repo:scan" for event in emitted)
+    args = list(captured["args"])
+    assert "--no-extensions" not in args
+    assert "--no-skills" in args
+
+
+def test_run_agent_process_message_guard_blocks_session(tmp_path, monkeypatch):
+    events = [
+        {"type": "session", "id": "session-1"},
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "toolCall",
+                        "id": "tool-1",
+                        "name": "bash",
+                        "arguments": {"command": "kill -9 $(pgrep daytona)"},
+                    }
+                ],
+            },
+        },
+        {"type": "agent_end", "status": "ok"},
+    ]
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        return FakeProcess(events)
+
+    def guard(msg):
+        if msg["role"] == "assistant":
+            return "blocked dangerous command"
+        return None
+
+    monkeypatch.setattr(agent.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    stream = StringIO()
+    sink = EventSink(stream, run_id="run-1")
+
+    result = asyncio.run(
+        agent.run_agent_process(
+            "inspect",
+            command_prefix=["pi"],
+            provider="openai",
+            model="gpt-5.5",
+            transcript_path=str(tmp_path / "transcript.jsonl"),
+            progress_prefix="[verify:F001]",
+            message_guard=guard,
+            event_sink=sink,
+        )
+    )
+
+    emitted = [json.loads(line) for line in stream.getvalue().splitlines()]
+    assert result.error == "blocked dangerous command"
+    assert result.result_message is None
+    assert any(
+        event.get("type") == "agent_error"
+        and event.get("data", event).get("error_type") == "MessageGuard"
+        for event in emitted
+    )
+
+
+def test_run_agent_process_loads_explicit_skills_with_discovery_disabled(tmp_path, monkeypatch):
+    events = [
+        {"type": "session", "id": "session-1"},
+        {"type": "agent_end", "status": "ok"},
+    ]
+    captured = {}
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        captured["args"] = args
+        return FakeProcess(events)
+
+    monkeypatch.setattr(agent.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    asyncio.run(
+        agent.run_agent_process(
+            "inspect",
+            command_prefix=["pi"],
+            provider="openai",
+            model="gpt-5.5",
+            transcript_path=str(tmp_path / "transcript.jsonl"),
+            skill_paths=["/opt/pithos/skills/daytona-computer-use"],
+        )
+    )
+
+    args = list(captured["args"])
+    assert "--no-skills" in args
+    skill_idx = args.index("--skill")
+    assert args[skill_idx + 1] == "/opt/pithos/skills/daytona-computer-use"

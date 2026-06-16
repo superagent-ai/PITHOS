@@ -20,6 +20,15 @@ from typing import Protocol
 
 from . import agent_image, docker_ops, sandbox as agent_sandbox
 from .agent import parse_xml_tag, run_agent, run_agent_process
+from .computer_use import (
+    COMPUTER_USE_DAYTONA,
+    COMPUTER_USE_ENV,
+    COMPUTER_USE_NONE,
+    DAYTONA_SAFE_API_PATHS,
+    VERIFIER_MODEL_ENV,
+    VERIFIER_PROVIDER_ENV,
+    normalize_computer_use_mode,
+)
 from .events import NULL_EVENT_SINK
 from .runtime_artifacts import (
     RUNTIME_BLOCKED,
@@ -930,11 +939,19 @@ class LiveAgentVerifier:
         model = str(agent_cfg.get("model") or "")
         if not provider or not model:
             return self._blocked(finding, plan, "verification agent provider/model is missing")
+        computer_use_mode = _profile_computer_use_mode(self.profile)
         with EphemeralAppSandbox(self.profile, finding_dir) as app:
             assert app.repo_copy is not None
             assert app.root is not None
             transcript = finding_dir / "live-agent-transcript.jsonl"
             if app.backend == "local":
+                local_env = _local_pi_env(
+                    app,
+                    agent_cfg,
+                    computer_use=computer_use_mode,
+                    provider=provider,
+                    model=model,
+                )
                 result = asyncio.run(
                     run_agent_process(
                         _localize_live_agent_paths(
@@ -947,15 +964,16 @@ class LiveAgentVerifier:
                         model=model,
                         session_dir=str(app.root / ".pi-sessions"),
                         cwd=str(app.root),
-                        env=_local_pi_env(app, agent_cfg),
+                        env=local_env,
                         transcript_path=str(transcript),
                         progress_prefix=f"[verify {finding.id}]",
-                        tools=["read", "bash"],
+                        tools=_live_agent_tools(computer_use_mode),
                         system_prompt=_localize_live_agent_paths(
-                            _live_agent_system_prompt(),
+                            _live_agent_system_prompt(computer_use_mode),
                             repo_path=app.repo_copy,
                             artifacts_path=finding_dir,
                         ),
+                        skill_paths=_live_agent_skill_paths(computer_use_mode),
                         event_sink=getattr(self, "event_sink", NULL_EVENT_SINK),
                     )
                 )
@@ -967,6 +985,7 @@ class LiveAgentVerifier:
                 (str(app.repo_copy), "/work/repo", "rw"),
                 (str(finding_dir), "/work/artifacts", "rw"),
             ]
+            container_env = {**agent_sandbox.container_env({}), **app.verification_env()}
             container_name = f"pithos-live-{finding.id.lower()}-{int(time.time())}"
             network = self.profile.environment.get("network")
             if not isinstance(network, str):
@@ -978,7 +997,7 @@ class LiveAgentVerifier:
                 runtime=agent_sandbox.runtime(),
                 network=network,
                 memory="4g",
-                env={**agent_sandbox.container_env({}), **app.verification_env()},
+                env=container_env,
                 mounts=mounts,
             )
             try:
@@ -990,8 +1009,9 @@ class LiveAgentVerifier:
                         model=model,
                         transcript_path=str(transcript),
                         progress_prefix=f"[verify:{finding.id}]",
-                        tools=["read", "bash"],
-                        system_prompt=_live_agent_system_prompt(),
+                        tools=_live_agent_tools(computer_use_mode),
+                        system_prompt=_live_agent_system_prompt(computer_use_mode),
+                        skill_paths=_live_agent_skill_paths(computer_use_mode),
                         event_sink=getattr(self, "event_sink", NULL_EVENT_SINK),
                     )
                 )
@@ -1029,6 +1049,24 @@ class LiveAgentVerifier:
             )
         verdict = _verdict_from_payload(finding, plan, verdict_data, plugin=self.name)
         verdict.artifacts["transcript"] = str(finding_dir / "live-agent-transcript.jsonl")
+        if _profile_computer_use_mode(self.profile) == COMPUTER_USE_DAYTONA:
+            daytona_policy = _daytona_computer_use_policy(result)
+            if daytona_policy:
+                return RuntimeVerdict(
+                    finding_id=finding.id,
+                    title=finding.title,
+                    plugin=self.name,
+                    status=RUNTIME_BLOCKED,
+                    confidence="low",
+                    evidence=[
+                        "Daytona computer use was requested, but the live-agent transcript did "
+                        "not include any Daytona Toolbox Computer Use API call.",
+                        *daytona_policy,
+                    ],
+                    error="missing Daytona computer-use API evidence",
+                    artifacts={"transcript": str(finding_dir / "live-agent-transcript.jsonl")},
+                    plan=plan.to_dict(),
+                )
         return verdict
 
     def _blocked(
@@ -1222,11 +1260,23 @@ def _route_from_files(files: list[str]) -> str | None:
     return None
 
 
-def _local_pi_env(app: EphemeralAppSandbox, agent_cfg: dict[str, object]) -> dict[str, str]:
+def _local_pi_env(
+    app: EphemeralAppSandbox,
+    agent_cfg: dict[str, object],
+    *,
+    computer_use: str = COMPUTER_USE_NONE,
+    provider: str = "",
+    model: str = "",
+) -> dict[str, str]:
     env = app.env()
     env["PI_OFFLINE"] = "1"
     env["PI_SKIP_VERSION_CHECK"] = "1"
     env["PI_TELEMETRY"] = "0"
+    if normalize_computer_use_mode(computer_use) == COMPUTER_USE_DAYTONA:
+        _strip_daytona_sandbox_credentials(env)
+        env[COMPUTER_USE_ENV] = COMPUTER_USE_DAYTONA
+        env[VERIFIER_PROVIDER_ENV] = provider
+        env[VERIFIER_MODEL_ENV] = model
     if agent_cfg.get("pi_config_dir"):
         assert app.root is not None
         pi_config_dir = Path(str(agent_cfg["pi_config_dir"]))
@@ -1240,10 +1290,138 @@ def _local_pi_env(app: EphemeralAppSandbox, agent_cfg: dict[str, object]) -> dic
     return env
 
 
+def _strip_daytona_sandbox_credentials(env: dict[str, str]) -> None:
+    for key in list(env):
+        upper = key.upper()
+        if "DAYTONA" in upper or upper.startswith("SUPERAGENT"):
+            env.pop(key, None)
+
+
+def _profile_computer_use_mode(profile: AppRuntimeProfile) -> str:
+    try:
+        return normalize_computer_use_mode(str(profile.verification.get("computer_use") or "none"))
+    except ValueError:
+        return COMPUTER_USE_NONE
+
+
+def _live_agent_tools(computer_use: str) -> list[str]:
+    normalize_computer_use_mode(computer_use)
+    return ["read", "bash"]
+
+
+def _live_agent_skill_paths(computer_use: str) -> list[str]:
+    if normalize_computer_use_mode(computer_use) != COMPUTER_USE_DAYTONA:
+        return []
+    return [str(_daytona_computer_use_skill_path())]
+
+
+def _daytona_computer_use_skill_path() -> Path:
+    return Path(__file__).resolve().parent / "skills" / "daytona-computer-use"
+
+
 def _localize_live_agent_paths(text: str, *, repo_path: Path, artifacts_path: Path) -> str:
     return text.replace("/work/repo", str(repo_path)).replace(
         "/work/artifacts", str(artifacts_path)
     )
+
+
+def _live_agent_daytona_prompt(profile: AppRuntimeProfile) -> str:
+    if _profile_computer_use_mode(profile) != COMPUTER_USE_DAYTONA:
+        return ""
+    return """\
+## Mandatory Daytona Desktop Verification Skill
+
+Verify this finding the way a Cursor agent verifies a feature: use the computer, open visible tools,
+interact with the live software, and produce screenshot-backed evidence.
+
+PITHOS loaded the `daytona-computer-use` skill for this run. Read and follow that skill before any
+desktop, browser UI, screenshot, accessibility, mouse, keyboard, window, display, or recording work.
+
+Superagent has already started Daytona Computer Use and enabled recordings. Use the local Daytona
+Toolbox Computer Use API at `http://127.0.0.1:2280`; do not use `cu-*` shim commands.
+
+Required workflow:
+
+1. Start with Computer Use API visibility: call `/computeruse/status`, `/computeruse/display/info`,
+   `/computeruse/display/windows`, `/computeruse/a11y/tree`, and `/computeruse/screenshot`, writing
+   JSON and decoded screenshot artifacts under `/work/artifacts`.
+2. Use normal `read` and `bash` tools when needed to understand or set up the project, but do not
+   accept or reject the finding from source review, typechecking, unit tests, or headless scripts alone.
+3. Open and use desktop-visible software through the API workflow in the skill:
+   - For web/app behavior, start the app if needed, open a browser to the local URL, click/type through
+     the vulnerable or protected flow, and capture before/after screenshots.
+   - For terminal-only behavior, open or focus a visible terminal, run the relevant command flow there,
+     and capture screenshots of the terminal evidence.
+4. Inspect screenshot image artifacts directly when the configured Pi model supports image inputs
+   (for example GPT-5.5). If image inspection is unavailable or ambiguous, fall back to textual
+   evidence from `/computeruse/a11y/tree`, browser/DOM output, terminal logs, and app responses
+   instead of claiming that screenshots cannot be used.
+5. The final verdict must cite the Computer Use API calls, screenshots, image/text observations, and
+   visible desktop observations that
+   confirm, disprove, or block the finding. A verdict based only on `read`, `grep`, package install,
+   build, test, or a reproduction script is invalid for Daytona computer-use verification.
+
+"""
+
+
+def _daytona_computer_use_policy(result) -> list[str]:
+    for msg in getattr(result, "messages", []) or []:
+        if msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "toolCall":
+                continue
+            name = str(block.get("name") or "")
+            if name != "bash":
+                continue
+            args = block.get("arguments")
+            command = args.get("command") if isinstance(args, dict) else ""
+            if _bash_command_uses_daytona_api(str(command)):
+                return []
+    return ["no Daytona Toolbox Computer Use API call was run"]
+
+
+def _normalize_daytona_command_text(command: str) -> str:
+    for dash in ("\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2212"):
+        command = command.replace(dash, "-")
+    return command.lower()
+
+
+def _daytona_bash_segments(command: str) -> list[str]:
+    return [
+        segment.strip()
+        for segment in re.split(r"\s*(?:&&|\|\||;|\n|\|)\s*", command)
+        if segment.strip()
+    ]
+
+
+def _segment_calls_safe_daytona_api(segment: str) -> bool:
+    return _segment_calls_daytona_api_path(segment, DAYTONA_SAFE_API_PATHS)
+
+
+def _segment_calls_daytona_api_path(segment: str, paths: tuple[str, ...]) -> bool:
+    for path in paths:
+        if _daytona_api_path_pattern(path).search(segment):
+            return True
+    return False
+
+
+def _daytona_api_path_pattern(path: str) -> re.Pattern[str]:
+    pattern = re.escape(path)
+    pattern = pattern.replace(re.escape("{processName}"), r"[^/?#\s]+")
+    pattern = pattern.replace(re.escape("{id}"), r"[^/?#\s]+")
+    return re.compile(pattern)
+
+
+def _bash_command_uses_daytona_api(command: str) -> bool:
+    normalized = _normalize_daytona_command_text(command)
+    for segment in _daytona_bash_segments(normalized):
+        if _segment_calls_safe_daytona_api(segment):
+            return True
+    return False
 
 
 def _extract_verdict_payload(text: str) -> dict[str, object] | None:
@@ -1302,8 +1480,8 @@ def _verdict_from_payload(
         )
 
 
-def _live_agent_system_prompt() -> str:
-    return """\
+def _live_agent_system_prompt(computer_use: str = COMPUTER_USE_NONE) -> str:
+    prompt = """\
 You are running authorized live security verification inside a disposable PITHOS sandbox.
 
 Hard requirements:
@@ -1315,6 +1493,43 @@ Hard requirements:
   reliable evidence.
 - Output exactly one <runtime_verdict_json>...</runtime_verdict_json> object.
 """
+    if normalize_computer_use_mode(computer_use) != COMPUTER_USE_DAYTONA:
+        return prompt
+    return (
+        prompt
+        + """
+Daytona Computer Use:
+- The outer Superagent Daytona sandbox has already started Daytona Computer Use and enabled
+  recordings for this live agent.
+- PITHOS loaded the `daytona-computer-use` skill. Use that skill's Daytona Toolbox API workflow for
+  desktop, browser UI, screenshots, accessibility, mouse, keyboard, window, display, and recording
+  evidence.
+- Do not use `cu-*` shim commands, create wrappers, start Xvfb, start XFCE, start x11vnc, start
+  noVNC, or create a nested Daytona sandbox yourself.
+- Do not kill `/usr/local/lib/daytona-computer-use`, `/usr/local/bin/daytona`, or PID 1. Do not run
+  `/usr/local/bin/daytona`, and do not restart Xvfb, x11vnc, noVNC, xfce, Daytona services, or
+  Daytona Computer Use.
+- Do not use raw VNC, X11, window-manager, display, or Daytona infrastructure commands directly.
+  Desktop/computer-use control and diagnostics must use the local Toolbox API only.
+- You may use normal read/bash tools to understand or set up the project, but every Daytona verdict
+  must be verified through visible desktop interaction: browser flows, terminal flows, screenshots,
+  accessibility tree evidence, or other Toolbox API observations.
+- Your first computer-use bash actions should call `/computeruse/status` and
+  `/computeruse/screenshot`.
+- Open/use browser or terminal windows as needed, like a Cursor agent verifying a feature in its VM.
+- Take another screenshot after desktop/UI actions. If your configured Pi model supports image inputs
+  such as GPT-5.5, inspect the screenshot image directly; otherwise corroborate the screenshot with
+  `/computeruse/a11y/tree`, DOM output, terminal output, logs, or other textual UI evidence.
+- Include the Toolbox API endpoints you called and their artifact paths in the final runtime verdict
+  evidence.
+- Treat coordinates as screenshot/API-space coordinates when display scaling is reported.
+- If any Toolbox API call returns `connection is shut down`, stop using Computer Use and emit a
+  blocked verdict with evidence that Daytona Computer Use infrastructure is unavailable.
+- If UI actions do not affect the expected screen, use `/computeruse/status`,
+  `/computeruse/display/info`, `/computeruse/display/windows`, `/computeruse/process-status`, and
+  `/computeruse/a11y/tree` diagnostics before trying more actions.
+"""
+    )
 
 
 def _live_agent_prompt(profile: AppRuntimeProfile, finding: RuntimeFinding) -> str:
@@ -1333,6 +1548,7 @@ def _live_agent_prompt(profile: AppRuntimeProfile, finding: RuntimeFinding) -> s
     return f"""\
 Verify this PITHOS finding against the live project mounted at /work/repo.
 
+{_live_agent_daytona_prompt(profile)}
 Finding:
 {json.dumps(finding.to_dict(), indent=2)}
 

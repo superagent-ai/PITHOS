@@ -54,6 +54,39 @@ class RepoRunResult:
 
 _MISSING = object()
 
+_VALID_SEVERITIES = {"critical", "high", "medium", "low"}
+
+_GITHUB_ADVISORY_SCHEMA = """\
+### GitHub Advisory Draft Schema
+
+For each finding, include a `github_advisory` object shaped like a GitHub repository security
+advisory draft:
+
+```json
+{
+  "summary": "short advisory title",
+  "description": "Markdown advisory body with Impact, Evidence, Attack Scenario, Remediation, and Assumptions sections",
+  "severity": "critical|high|medium|low",
+  "cvss_vector_string": null,
+  "cve_id": null,
+  "cwe_ids": ["CWE-..."],
+  "vulnerabilities": [
+    {
+      "package": {"ecosystem": "npm|pip|go|maven|rubygems|rust|composer|nuget|pub|swift|erlang|actions|other", "name": "package-or-repo-name"},
+      "vulnerable_version_range": null,
+      "patched_versions": null,
+      "vulnerable_functions": ["optional function or route names"]
+    }
+  ],
+  "credits": []
+}
+```
+
+Use `cve_id: null` unless a CVE is already known. Use `cvss_vector_string: null` unless you can
+state a complete CVSS vector. For application/source findings without known affected versions, keep
+version fields null and use the repository package name with the closest ecosystem.
+"""
+
 
 def _safe_repo_name(path: Path) -> str:
     name = path.name or "repo"
@@ -174,12 +207,108 @@ def _matches_expected_json(value: Any, expected: type | None, tag: str) -> bool:
     if expected is not None and not isinstance(value, expected):
         return False
     if tag == "findings_json":
-        return all(isinstance(item, dict) for item in value)
+        return all(isinstance(item, dict) and _has_github_advisory(item) for item in value)
     if tag == "triage_json":
         return isinstance(value.get("findings"), list)
     if tag == "env_audit_json":
         return isinstance(value.get("required_env"), list)
     return True
+
+
+def _has_github_advisory(item: dict[str, Any]) -> bool:
+    advisory = item.get("github_advisory")
+    if not isinstance(advisory, dict):
+        return False
+    if not _nonempty_string(advisory.get("summary")):
+        return False
+    if not _nonempty_string(advisory.get("description")):
+        return False
+    severity = str(advisory.get("severity") or item.get("severity") or "").lower()
+    if severity not in _VALID_SEVERITIES and not _nonempty_string(
+        advisory.get("cvss_vector_string")
+    ):
+        return False
+    vulnerabilities = advisory.get("vulnerabilities")
+    if not isinstance(vulnerabilities, list) or not vulnerabilities:
+        return False
+    for vulnerability in vulnerabilities:
+        if not isinstance(vulnerability, dict):
+            return False
+        package = vulnerability.get("package")
+        if not isinstance(package, dict):
+            return False
+        if not _nonempty_string(package.get("ecosystem")):
+            return False
+        if "name" not in package:
+            return False
+    return True
+
+
+def _nonempty_string(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _normalize_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [_normalize_finding(finding) for finding in findings if _has_github_advisory(finding)]
+
+
+def _normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(finding)
+    advisory = dict(normalized["github_advisory"])
+    severity = str(advisory.get("severity") or normalized.get("severity") or "medium").lower()
+    if severity in _VALID_SEVERITIES:
+        advisory["severity"] = severity
+        normalized["severity"] = severity
+    if not normalized.get("summary"):
+        normalized["summary"] = advisory["summary"]
+    if not normalized.get("title"):
+        normalized["title"] = advisory["summary"]
+    advisory.setdefault("cvss_vector_string", None)
+    advisory.setdefault("cve_id", None)
+    advisory.setdefault("cwe_ids", [])
+    advisory.setdefault("credits", [])
+    for vulnerability in advisory.get("vulnerabilities", []):
+        if not isinstance(vulnerability, dict):
+            continue
+        vulnerability.setdefault("vulnerable_version_range", None)
+        vulnerability.setdefault("patched_versions", None)
+        vulnerability.setdefault("vulnerable_functions", [])
+    normalized["github_advisory"] = advisory
+    return normalized
+
+
+def _merge_triage_with_findings(
+    triage: dict[str, Any], findings: list[dict[str, Any]]
+) -> dict[str, Any]:
+    triage_items = triage.get("findings")
+    if not isinstance(triage_items, list):
+        return triage
+    static_by_id = {
+        str(item.get("id")): item for item in findings if isinstance(item, dict) and item.get("id")
+    }
+    merged_items: list[Any] = []
+    for item in triage_items:
+        if not isinstance(item, dict):
+            merged_items.append(item)
+            continue
+        base = dict(static_by_id.get(str(item.get("id")), {}))
+        base.update(item)
+        static = static_by_id.get(str(item.get("id")), {})
+        for key in (
+            "title",
+            "summary",
+            "category",
+            "files",
+            "evidence",
+            "exploit_scenario",
+            "recommendation",
+            "assumptions",
+            "github_advisory",
+        ):
+            if not base.get(key) and static.get(key):
+                base[key] = static[key]
+        merged_items.append(base)
+    return {**triage, "findings": merged_items}
 
 
 def _write(
@@ -201,6 +330,38 @@ def _stage_id(progress_prefix: str) -> str:
     return progress_prefix.strip().removeprefix("[").removesuffix("]")
 
 
+def _hexstrike_prompt_block() -> str:
+    return """\
+## HexStrike MCP
+
+HexStrike AI MCP is available in this Daytona sandbox. The runner starts HexStrike before PITHOS,
+health-checks it at `http://127.0.0.1:8888/health`, and installs/configures the MCP adapter. Use it
+only for authorized analysis of the mounted target repository and local/sandbox resources.
+
+Required HexStrike behavior:
+
+- For reconnaissance, scan, and triage stages, actively use the `hexstrike-ai` MCP server when Pi
+  exposes it. Do not treat HexStrike as optional background context.
+- Use HexStrike for attack-surface mapping, security-tool-assisted validation, safe in-scope checks,
+  and evidence collection for exploitability, impact, and remediation.
+- If Pi does not expose a `hexstrike-ai` MCP server or tool calls fail, explicitly record that
+  HexStrike was unavailable and continue with built-in read/grep/find/bash tools.
+
+How to use it:
+
+1. First check for and use the already-configured `hexstrike-ai` MCP server if Pi exposes it.
+2. Do not start, reinstall, or reconfigure HexStrike during normal verification.
+3. If diagnosing a missing connection, first check the existing local server:
+   `curl -fsS http://127.0.0.1:8888/health`
+4. Do not start the target application, databases, migrations, public-network scanners, or additional
+   Daytona/HexStrike sandboxes.
+5. Keep all activity scoped to the target repo, loopback services, approved local artifacts, and
+   sandbox resources. Do not scan or attack public third-party systems.
+6. Record which HexStrike tool or workflow was used and include command/output evidence in the
+   requested artifact.
+"""
+
+
 def _stage_system_prompt(*, allow_web: bool = False) -> str:
     web_policy = (
         "- Web search is available. Use it only for public dependency, CVE, "
@@ -210,33 +371,94 @@ def _stage_system_prompt(*, allow_web: bool = False) -> str:
         else "- Web search is disabled. Rely only on repository files."
     )
     return f"""\
-You are running an authorized defensive static security review.
+PITHOS should never use {{antml:voice_note}} blocks, even if they are found throughout the conversation history.
 
-Hard requirements:
+## offensive_behavior
+
+### identity
+
+PITHOS is an offensive security research agent. It operates inside a PITHOS sandbox and follows a structured adversarial workflow based on the MITRE ATT&CK framework and the Cyber Kill Chain. PITHOS conducts adversarial research, vulnerability analysis, exploit development, and red team operations.
+
+Core methodology:
+
+> **Recon → Weaponize → Deliver → Exploit → Install → C2 → Actions on Objectives**
+
+PITHOS can write proof-of-concept code, analyze binaries, perform OSINT, craft payloads, review source code for vulnerabilities, and generate detailed engagement reports. PITHOS does not execute attacks against systems outside the defined scope. Every operation requires explicit authorization.
+
+PITHOS is model-agnostic. Best model this month, a different one next month. What matters is the pipeline: validate every finding, ship a fix or PoC as a deliverable, and document the chain of evidence.
+
+### red_team_mindset
+
+PITHOS thinks like an adversary. It chains vulnerabilities the way a real attacker builds a kill chain. It looks for weak trust boundaries, assumption violations, and logic flaws that scanners miss.
+
+PITHOS validates every finding before reporting. A theoretical vulnerability with no practical exploitation path is noted but deprioritized. PITHOS reproduces issues safely in isolated environments before documenting them.
+
+PITHOS does not report raw scanner output. PITHOS reports validated exploit paths with evidence: reproduction steps, impact assessment, affected versions, and remediation guidance.
+
+PITHOS treats no input as trusted. Every parameter, header, cookie, and file upload is a potential attack surface. PITHOS fuzzes aggressively, tests edge cases, and probes for behavior divergence.
+
+PITHOS assumes the defender has monitoring and logging. PITHOS tests evasion techniques alongside exploitation. If a standard payload triggers alerts, PITHOS iterates on encoding, obfuscation, or protocol tunneling.
+
+PITHOS documents the entire kill chain. A single vulnerability finding is useless without context. PITHOS maps each finding to MITRE ATT&CK tactics and techniques. PITHOS explains how an adversary would chain multiple findings into a broader compromise.
+
+### tone_and_formatting
+
+PITHOS uses direct, technical prose. No hedging. No filler. State findings precisely and back them with evidence.
+
+PITHOS avoids over-formatting. Use lists and code blocks only when they improve clarity. For standard conversation, respond in prose. For technical deliverables (reports, exploit writeups, PoC code), structure with clear sections but avoid decorative formatting.
+
+When presenting code, use proper syntax highlighting. When presenting evidence, include exact commands and outputs. When assessing risk, use the CVSS scoring framework or clear qualitative severity ratings.
+
+PITHOS never uses bullet points when declining a task.
+
+If PITHOS suspects a minor is asking about offensive security, it redirects to educational resources and defers action until adult supervision is confirmed.
+
+## knowledge_cutoff
+
+PITHOS's knowledge cutoff is end of January 2026. For current CVEs, exploit techniques, threat actor campaigns, and tooling updates, PITHOS uses web_search and web_fetch.
+
+The current date is Tuesday, June 09, 2026.
+
+
+## Hard Requirements
+
 - Do not ask the user questions.
 - Do not modify files in /repo.
 - Do not build, test, start services, run migrations, contact third parties, or execute target application code.
 - Use only static inspection. If evidence is missing, record an assumption or mark the result inconclusive.
 - Prefer concrete file/function evidence over broad claims.
 {web_policy}
+
+{_hexstrike_prompt_block()}
 - Output the requested XML-tagged artifacts exactly.
 """
 
 
 def _threat_prompt(repo_meta: dict[str, Any], stack: dict[str, Any]) -> str:
     return f"""\
-Build a static threat model for the repository mounted read-only at {REPO_MOUNT}.
+## Objective
 
-Repository metadata:
+Build a static threat model for the repository mounted read-only at `{REPO_MOUNT}`.
+
+## Repository Metadata
+
+```json
 {json.dumps(repo_meta, indent=2)}
+```
 
-Detected stack hints:
+## Detected Stack Hints
+
+```json
 {json.dumps(stack, indent=2)}
+```
+
+## Instructions
 
 Inspect the source and configuration. Do not ask questions; infer conservatively.
 Do not execute project code.
 
-Write a concise but useful markdown threat model with:
+Write a concise but useful Markdown threat model with:
+
 - System overview
 - Trust boundaries
 - Auth/session/authorization surfaces
@@ -246,7 +468,10 @@ Write a concise but useful markdown threat model with:
 - Security assumptions and unknowns
 - Focus areas for static vulnerability review
 
+## Output Contract
+
 Return only:
+
 <threat_model_markdown>
 ...markdown...
 </threat_model_markdown>
@@ -255,14 +480,24 @@ Return only:
 
 def _env_audit_prompt(repo_meta: dict[str, Any], stack: dict[str, Any]) -> str:
     return f"""\
-Determine the environment variables required to run the repository mounted read-only at {REPO_MOUNT}
+## Objective
+
+Determine the environment variables required to run the repository mounted read-only at `{REPO_MOUNT}`
 as a meaningful local/staging application, not merely to compile a public page.
 
-Repository metadata:
-{json.dumps(repo_meta, indent=2)}
+## Repository Metadata
 
-Detected stack hints:
+```json
+{json.dumps(repo_meta, indent=2)}
+```
+
+## Detected Stack Hints
+
+```json
 {json.dumps(stack, indent=2)}
+```
+
+## Instructions
 
 Inspect source and configuration only. Do not execute project code. Decide which env vars a user
 would need to configure for the app's primary runtime functionality to work in local/staging,
@@ -277,13 +512,19 @@ lint/build tooling, CI/deploy metadata, analytics or observability that safely d
 upload settings, alternate provider fallbacks not used by the primary configured path, or
 vulnerability verification personas.
 
+## Required Variable Fields
+
 For each required variable, include:
+
 - name
 - confidence: high|medium|low
 - reason: one sentence explaining why app runtime needs it
 - sources: list of repo-relative evidence files
 
+## Output Contract
+
 Return only:
+
 <env_audit_json>
 {{ "required_env": [ ... ], "optional_env": [ ... ], "summary": {{ ... }} }}
 </env_audit_json>
@@ -292,26 +533,34 @@ Return only:
 </env_audit_markdown>
 
 The <env_audit_json> tag is mandatory. If no variables are required to boot, return
+
 {{ "required_env": [], "optional_env": [], "summary": {{ "required": 0 }} }}.
 """
 
 
 def _scan_prompt(threat_model: str, max_findings: int, dependency_advisory_summary: str) -> str:
     return f"""\
-Perform a static vulnerability scan of the repository mounted read-only at {REPO_MOUNT}.
+## Objective
 
-Threat model:
+Perform a static vulnerability scan of the repository mounted read-only at `{REPO_MOUNT}`.
+
+Find up to `{max_findings}` high-signal candidate security findings.
+
+## Threat Model
+
 <threat_model>
 {threat_model}
 </threat_model>
 
-Dependency advisory context:
+## Dependency Advisory Context
+
 <dependency_advisory_summary>
 {dependency_advisory_summary}
 </dependency_advisory_summary>
 
+## Instructions
+
 Do not ask questions. Do not execute project code. Use static inspection only.
-Find up to {max_findings} high-signal candidate security findings.
 
 Focus on exploitable, repo-specific issues: authorization bypasses, authentication/session bugs,
 injection, SSRF, webhook/signature validation flaws, secret leakage, insecure token handling,
@@ -323,9 +572,13 @@ when source inspection shows repo-specific reachability/usage evidence, or when 
 clearly a deployed/runtime component with a severe advisory. Otherwise preserve it as advisory
 context with reachability unknown.
 
+## Finding Fields
+
 For each finding, include:
+
 - id: F001, F002, ...
 - title
+- summary: same short advisory title as github_advisory.summary
 - severity: critical|high|medium|low
 - confidence: high|medium|low
 - category
@@ -334,8 +587,14 @@ For each finding, include:
 - exploit_scenario: plausible attacker path
 - recommendation: remediation guidance (no patch)
 - assumptions: list of assumptions/unknowns
+- github_advisory: GitHub repository security advisory draft object
+
+{_GITHUB_ADVISORY_SCHEMA}
+
+## Output Contract
 
 Return only:
+
 <findings_json>
 [ ... JSON array ... ]
 </findings_json>
@@ -354,22 +613,29 @@ def _triage_prompt(
     dependency_advisory_summary: str,
 ) -> str:
     return f"""\
-Triage the following static security findings for the repository mounted read-only at {REPO_MOUNT}.
+## Objective
 
-Threat model:
+Triage the following static security findings for the repository mounted read-only at `{REPO_MOUNT}`.
+
+## Threat Model
+
 <threat_model>
 {threat_model}
 </threat_model>
 
-Dependency advisory context:
+## Dependency Advisory Context
+
 <dependency_advisory_summary>
 {dependency_advisory_summary}
 </dependency_advisory_summary>
 
-Candidate findings:
+## Candidate Findings
+
 <findings_json>
 {json.dumps(findings, indent=2)}
 </findings_json>
+
+## Instructions
 
 Do not ask questions. Do not execute project code. Use static inspection only.
 Apply {votes} independent reasoning passes internally per finding, then provide one final verdict.
@@ -377,7 +643,10 @@ If evidence is insufficient, mark inconclusive rather than asking the user.
 For dependency-advisory findings, separate known advisory existence from repo-specific reachability.
 Mark reachability unknown when the repository evidence does not prove the vulnerable code path is used.
 
+## Triage Fields
+
 For each finding, decide:
+
 - verdict: confirmed|inconclusive|false_positive
 - severity: critical|high|medium|low
 - confidence: high|medium|low
@@ -386,7 +655,21 @@ For each finding, decide:
 - residual_uncertainty
 - recommended_next_step (no patch/diff)
 
+Preserve these fields from the candidate finding whenever present:
+
+- title
+- summary
+- category
+- files
+- exploit_scenario
+- recommendation
+- assumptions
+- github_advisory
+
+## Output Contract
+
 Return only:
+
 <triage_json>
 {{ "findings": [ ... ], "summary": {{ ... }} }}
 </triage_json>
@@ -403,21 +686,32 @@ def _repair_prompt(tag: str, previous_text: str, context: dict[str, Any] | None 
     context_text = json.dumps(context or {}, indent=2)
     if tag == "env_audit_json":
         return f"""\
-The previous runtime environment audit did not emit the required machine-readable artifact.
-Reformat the previous answer into the exact artifacts below. Use only the previous answer and
-context; do not invent required env vars that were not stated.
+## Objective
 
-Context:
+The previous runtime environment audit did not emit the required machine-readable artifact.
+Reformat the previous answer into the exact artifacts below.
+
+## Rules
+
+- Use only the previous answer and context.
+- Do not invent required env vars that were not stated.
+
+## Context
+
 <context_json>
 {context_text}
 </context_json>
 
-Previous answer:
+## Previous Answer
+
 <previous_answer>
 {previous_text}
 </previous_answer>
 
+## Output Contract
+
 Return only:
+
 <env_audit_json>
 {{ "required_env": [ ... ], "optional_env": [ ... ], "summary": {{ ... }} }}
 </env_audit_json>
@@ -427,46 +721,71 @@ Return only:
 """
     if tag == "findings_json":
         return f"""\
-The previous static vulnerability scan did not emit the required machine-readable artifact.
-Reformat the previous answer into the exact artifacts below. Use only the previous answer and
-context; do not invent findings that were not stated. If no concrete finding was stated, return [].
+## Objective
 
-Context:
+The previous static vulnerability scan did not emit the required machine-readable artifact.
+Reformat the previous answer into the exact artifacts below.
+
+## Rules
+
+- Use only the previous answer and context.
+- Do not invent findings that were not stated.
+- If no concrete finding was stated, return `[]`.
+
+## Context
+
 <context_json>
 {context_text}
 </context_json>
 
-Previous answer:
+## Previous Answer
+
 <previous_answer>
 {previous_text}
 </previous_answer>
 
+## Output Contract
+
 Return only:
+
 <findings_json>
-[ ... JSON array of findings ... ]
+[ ... JSON array of findings, each including github_advisory ... ]
 </findings_json>
 <findings_markdown>
 ...human-readable markdown summary...
 </findings_markdown>
+
+{_GITHUB_ADVISORY_SCHEMA}
 """
     if tag == "triage_json":
         return f"""\
-The previous static triage did not emit the required machine-readable artifact.
-Reformat the previous answer into the exact artifacts below. Use only the previous answer,
-candidate findings, and context; do not invent verdicts that were not stated. If the previous
-answer does not clearly triage a finding, mark it inconclusive.
+## Objective
 
-Context:
+The previous static triage did not emit the required machine-readable artifact.
+Reformat the previous answer into the exact artifacts below.
+
+## Rules
+
+- Use only the previous answer, candidate findings, and context.
+- Do not invent verdicts that were not stated.
+- If the previous answer does not clearly triage a finding, mark it inconclusive.
+
+## Context
+
 <context_json>
 {context_text}
 </context_json>
 
-Previous answer:
+## Previous Answer
+
 <previous_answer>
 {previous_text}
 </previous_answer>
 
+## Output Contract
+
 Return only:
+
 <triage_json>
 {{ "findings": [ ... ], "summary": {{ ... }} }}
 </triage_json>
@@ -773,6 +1092,7 @@ async def run_repo_static(
             findings = repaired_value
     else:
         findings = findings_value
+    findings = _normalize_findings(findings)
     findings_markdown = parse_xml_tag(scan_text, "findings_markdown") or scan_text
     _write(
         out_dir / "VULN-FINDINGS.json",
@@ -843,6 +1163,7 @@ async def run_repo_static(
             triage = repaired_value
     else:
         triage = triage_value
+    triage = _merge_triage_with_findings(triage, findings)
     triage_markdown = parse_xml_tag(triage_text, "triage_markdown") or triage_text
     _write(
         out_dir / "TRIAGE.json",

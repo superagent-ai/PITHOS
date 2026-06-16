@@ -87,6 +87,7 @@ def test_docker_backend_preserves_container_mount_and_tools(tmp_path, monkeypatc
         "firecrawl_search",
         "firecrawl_scrape",
     ]
+    assert calls["agent_kwargs"]["enable_extensions"] is True
     assert calls["agent_kwargs"]["event_sink"] is sink
     assert calls["rm"] == "container"
 
@@ -131,8 +132,43 @@ def test_local_backend_invokes_pi_without_docker(tmp_path, monkeypatch):
     assert calls["kwargs"]["provider"] == "openai"
     assert calls["kwargs"]["model"] == "gpt-5.5"
     assert calls["kwargs"]["tools"] == ["read"]
+    assert calls["kwargs"]["enable_extensions"] is True
     assert calls["kwargs"]["env"]["OPENAI_API_KEY"] == "key"
     assert calls["kwargs"]["env"]["PI_OFFLINE"] == "1"
     assert calls["kwargs"]["event_sink"] is sink
     assert Path(calls["kwargs"]["cwd"]).name.startswith("pithos-static-")
     assert calls["kwargs"]["session_dir"].endswith(".pi-sessions")
+
+
+def test_local_backend_enables_extensions_with_pi_config_dir(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("print('ok')\n")
+    pi_config = tmp_path / "pi"
+    pi_config.mkdir()
+    calls = {}
+
+    async def fake_run_agent_process(prompt, **kwargs):
+        calls["kwargs"] = kwargs
+        return FakeResult("<artifact>local</artifact>")
+
+    monkeypatch.setattr(exec_backend, "run_agent_process", fake_run_agent_process)
+
+    asyncio.run(
+        exec_backend.LocalExecutionBackend().run_stage(
+            prompt="Inspect /repo",
+            provider="openai",
+            model="gpt-5.5",
+            agent_env={},
+            repo_path=repo,
+            pi_config_dir=pi_config,
+            stage_name="repo_test_scan",
+            transcript_path=tmp_path / "transcript.jsonl",
+            progress_prefix="[repo:scan]",
+            primary_tag="artifact",
+            system_prompt="Do not modify /repo",
+            tools=["read"],
+        )
+    )
+
+    assert calls["kwargs"]["enable_extensions"] is True

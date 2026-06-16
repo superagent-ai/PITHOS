@@ -143,3 +143,39 @@ To test or pin another package source, set:
 ```bash
 export PITHOS_FIRECRAWL_PI_PACKAGE=git:github.com/firecrawl/pi-firecrawl
 ```
+
+## Daytona Computer Use
+
+`--computer-use daytona` is for Superagent runs where the outer Daytona sandbox
+has already started Computer Use and enabled recordings. PITHOS loads a bundled
+Pi skill that teaches the live agent to use the local Daytona Toolbox Computer
+Use API at `http://127.0.0.1:2280`. PITHOS does not create a nested Daytona
+sandbox, create wrappers, run `/usr/local/bin/daytona`, kill Daytona processes,
+or start/restart Xvfb, XFCE, x11vnc, noVNC, Daytona services, or Computer Use.
+
+Run live verification in the outer disposable sandbox:
+
+```bash
+pithos run /path/to/repo \
+  --execute-app \
+  --sandbox-mode local \
+  --computer-use daytona
+```
+
+The bundled skill documents safe Computer Use API endpoints for status,
+display/window inspection, screenshots, mouse movement/button control, keyboard
+input/hotkeys, scrolling, dragging, accessibility-tree inspection, and
+recordings. The live-agent prompt tells Pi to use normal investigation tools as
+needed, but always verify through Toolbox API evidence before accepting a
+runtime verdict. Normal repo/app commands are still allowed, but desktop,
+display, VNC, X11, window, mouse, keyboard, screenshot, and accessibility
+operations must use the Toolbox API. Multimodal Pi models such as GPT-5.5 can
+inspect saved screenshot artifacts directly; when image inspection is
+unavailable or ambiguous, agents should corroborate with textual UI evidence
+such as `/computeruse/a11y/tree`, DOM output, terminal logs, and app responses.
+PITHOS strips Daytona/Superagent sandbox-creation credentials from the
+live-agent environment so the agent can use only the existing local API. The
+bundled skill tells live agents to avoid killing Daytona processes, running
+Daytona binaries, using raw VNC/X11 tools, calling Computer Use
+stop/start/restart endpoints, or continuing after the Toolbox API reports
+`connection is shut down`.

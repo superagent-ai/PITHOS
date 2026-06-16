@@ -41,7 +41,7 @@ import re
 import sys
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .events import NULL_EVENT_SINK, EventSinkLike
 
@@ -272,8 +272,8 @@ class AgentResult:
 DEFAULT_TOOLS = ["read", "write", "edit", "bash"]
 
 # pi resources we deliberately do NOT load by default — the agent gets exactly
-# the system prompt, tools, and target source we hand it. Extensions are enabled
-# only when the caller needs them, such as Firecrawl web search.
+# the system prompt, tools, and target source we hand it. Extensions stay enabled
+# so sandbox-provided MCP servers can be discovered.
 HERMETIC_FLAGS = [
     "--no-context-files",
     "--no-skills",
@@ -284,6 +284,7 @@ HERMETIC_FLAGS = [
 # Sessions live inside the (ephemeral) container so a transient-failure resume
 # can reload full context with --session-id.
 SESSION_DIR = "/work/.pi-sessions"
+MessageGuard = Callable[[dict], str | None]
 
 
 async def run_agent_process(
@@ -301,7 +302,9 @@ async def run_agent_process(
     progress_prefix: str | None = None,
     tools: list[str] | None = None,
     system_prompt: str | None = None,
-    enable_extensions: bool = False,
+    enable_extensions: bool = True,
+    skill_paths: Sequence[str] | None = None,
+    message_guard: MessageGuard | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> AgentResult:
     """Run a pi coding-agent session via a prepared command launcher.
@@ -355,6 +358,8 @@ async def run_agent_process(
             cmd += ["--tools", ",".join(tool_list)] if tool_list else ["--no-tools"]
             if system_prompt:
                 cmd += ["--system-prompt", system_prompt]
+            for skill_path in skill_paths or ():
+                cmd += ["--skill", skill_path]
             # On resume the session already holds the full context; a short
             # "continue" nudges pi to keep going. First launch sends the prompt.
             cmd += ["continue"] if attempt > 0 else [prompt]
@@ -402,6 +407,20 @@ async def run_agent_process(
                         if transcript_file:
                             transcript_file.write(json.dumps(_truncate_tool_results(msg)) + "\n")
                             transcript_file.flush()
+                        if message_guard and (blocked_reason := message_guard(msg)):
+                            result.error = blocked_reason
+                            event_sink.emit(
+                                "agent_error",
+                                {
+                                    "attempt": attempt,
+                                    "error_type": "MessageGuard",
+                                    "error": blocked_reason,
+                                },
+                                stage=stage,
+                            )
+                            proc.terminate()
+                            await proc.wait()
+                            return result
                         if msg.get("role") == "assistant":
                             assistant_count += 1
                             tool_call_count += sum(
@@ -518,7 +537,9 @@ async def run_agent(
     progress_prefix: str | None = None,
     tools: list[str] | None = None,
     system_prompt: str | None = None,
-    enable_extensions: bool = False,
+    enable_extensions: bool = True,
+    skill_paths: Sequence[str] | None = None,
+    message_guard: MessageGuard | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> AgentResult:
     """Run a pi coding-agent session via ``docker exec`` inside ``container``.
@@ -556,5 +577,7 @@ async def run_agent(
         tools=tools,
         system_prompt=system_prompt,
         enable_extensions=enable_extensions,
+        skill_paths=skill_paths,
+        message_guard=message_guard,
         event_sink=event_sink,
     )
