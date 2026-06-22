@@ -25,6 +25,8 @@ from .computer_use import (
     COMPUTER_USE_ENV,
     COMPUTER_USE_NONE,
     DAYTONA_SAFE_API_PATHS,
+    IMAGE_MODEL_ENV,
+    IMAGE_PROVIDER_ENV,
     VERIFIER_MODEL_ENV,
     VERIFIER_PROVIDER_ENV,
     normalize_computer_use_mode,
@@ -951,6 +953,7 @@ class LiveAgentVerifier:
                     computer_use=computer_use_mode,
                     provider=provider,
                     model=model,
+                    image_agent_cfg=_profile_image_agent_config(self.profile),
                 )
                 result = asyncio.run(
                     run_agent_process(
@@ -985,7 +988,11 @@ class LiveAgentVerifier:
                 (str(app.repo_copy), "/work/repo", "rw"),
                 (str(finding_dir), "/work/artifacts", "rw"),
             ]
-            container_env = {**agent_sandbox.container_env({}), **app.verification_env()}
+            container_env = {
+                **agent_sandbox.container_env({}),
+                **app.verification_env(),
+                **_image_agent_env(_profile_image_agent_config(self.profile)),
+            }
             container_name = f"pithos-live-{finding.id.lower()}-{int(time.time())}"
             network = self.profile.environment.get("network")
             if not isinstance(network, str):
@@ -1267,6 +1274,7 @@ def _local_pi_env(
     computer_use: str = COMPUTER_USE_NONE,
     provider: str = "",
     model: str = "",
+    image_agent_cfg: dict[str, str] | None = None,
 ) -> dict[str, str]:
     env = app.env()
     env["PI_OFFLINE"] = "1"
@@ -1277,6 +1285,7 @@ def _local_pi_env(
         env[COMPUTER_USE_ENV] = COMPUTER_USE_DAYTONA
         env[VERIFIER_PROVIDER_ENV] = provider
         env[VERIFIER_MODEL_ENV] = model
+        env.update(_image_agent_env(image_agent_cfg))
     if agent_cfg.get("pi_config_dir"):
         assert app.root is not None
         pi_config_dir = Path(str(agent_cfg["pi_config_dir"]))
@@ -1288,6 +1297,16 @@ def _local_pi_env(
                 shutil.copy2(source, target / name)
         env["HOME"] = str(app.root / "home")
     return env
+
+
+def _image_agent_env(image_agent_cfg: dict[str, str] | None) -> dict[str, str]:
+    if not image_agent_cfg:
+        return {}
+    provider = image_agent_cfg.get("provider")
+    model = image_agent_cfg.get("model")
+    if not provider or not model:
+        return {}
+    return {IMAGE_PROVIDER_ENV: provider, IMAGE_MODEL_ENV: model}
 
 
 def _strip_daytona_sandbox_credentials(env: dict[str, str]) -> None:
@@ -1302,6 +1321,17 @@ def _profile_computer_use_mode(profile: AppRuntimeProfile) -> str:
         return normalize_computer_use_mode(str(profile.verification.get("computer_use") or "none"))
     except ValueError:
         return COMPUTER_USE_NONE
+
+
+def _profile_image_agent_config(profile: AppRuntimeProfile) -> dict[str, str]:
+    image_agent = profile.verification.get("image_agent")
+    if not isinstance(image_agent, dict):
+        return {}
+    provider = str(image_agent.get("provider") or "")
+    model = str(image_agent.get("model") or "")
+    if not provider or not model:
+        return {}
+    return {"provider": provider, "model": model}
 
 
 def _live_agent_tools(computer_use: str) -> list[str]:
@@ -1325,10 +1355,42 @@ def _localize_live_agent_paths(text: str, *, repo_path: Path, artifacts_path: Pa
     )
 
 
+def _live_agent_image_analysis_prompt(profile: AppRuntimeProfile) -> str:
+    if not _profile_image_agent_config(profile):
+        return ""
+    return f"""\
+
+Configured image-analysis delegate:
+
+- `{IMAGE_PROVIDER_ENV}` and `{IMAGE_MODEL_ENV}` are set for this live agent.
+- After capturing screenshot PNG artifacts, run a Pi sub-call with those env vars so a
+  vision-capable model can describe the screenshots for your main verification loop.
+- Save the JSONL/text output under `/work/artifacts/daytona-computer-use/`, for example:
+
+```bash
+mkdir -p /work/artifacts/daytona-computer-use
+shots=$(find /work/artifacts/daytona-computer-use -type f \\( -name '*.png' -o -name '*.jpg' -o -name '*.jpeg' -o -name '*.webp' \\) | sort)
+if [ -n "$shots" ]; then
+  pi --mode json \\
+    --provider "${{{IMAGE_PROVIDER_ENV}}}" \\
+    --model "${{{IMAGE_MODEL_ENV}}}" \\
+    --tools read \\
+    --no-context-files --no-skills --no-prompt-templates --no-themes \\
+    "Analyze these PITHOS verification screenshots and return concise textual observations, visible UI state, readable text, and security-relevant evidence. Screenshot paths: $shots" \\
+    > /work/artifacts/daytona-computer-use/image-analysis.jsonl
+fi
+```
+
+- Read the image-analysis output before deciding the runtime verdict, and cite its artifact path and
+  observations in `runtime_verdict_json.evidence`.
+"""
+
+
 def _live_agent_daytona_prompt(profile: AppRuntimeProfile) -> str:
     if _profile_computer_use_mode(profile) != COMPUTER_USE_DAYTONA:
         return ""
-    return """\
+    image_prompt = _live_agent_image_analysis_prompt(profile)
+    return f"""\
 ## Mandatory Daytona Desktop Verification Skill
 
 Verify this finding the way a Cursor agent verifies a feature: use the computer, open visible tools,
@@ -1361,6 +1423,7 @@ Required workflow:
    confirm, disprove, or block the finding. A verdict based only on `read`, `grep`, package install,
    build, test, or a reproduction script is invalid for Daytona computer-use verification.
 
+{image_prompt}
 """
 
 
@@ -1520,6 +1583,9 @@ Daytona Computer Use:
 - Take another screenshot after desktop/UI actions. If your configured Pi model supports image inputs
   such as GPT-5.5, inspect the screenshot image directly; otherwise corroborate the screenshot with
   `/computeruse/a11y/tree`, DOM output, terminal output, logs, or other textual UI evidence.
+- If `PITHOS_IMAGE_PROVIDER` and `PITHOS_IMAGE_MODEL` are set, use that configured Pi image-analysis
+  delegate for screenshot PNG artifacts before emitting your verdict, then cite the resulting
+  analysis artifact and observations.
 - Include the Toolbox API endpoints you called and their artifact paths in the final runtime verdict
   evidence.
 - Treat coordinates as screenshot/API-space coordinates when display scaling is reported.

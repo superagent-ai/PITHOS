@@ -97,6 +97,12 @@ Then focus/invoke/set values with:
 - Any recording IDs or recording metadata used.
 - Why the live UI evidence confirms, disproves, or blocks the finding.
 
+If `PITHOS_IMAGE_PROVIDER` and `PITHOS_IMAGE_MODEL` are set, use them to run a separate Pi
+image-analysis pass over captured screenshot PNG/JPEG/WebP artifacts before deciding the verdict.
+Save that output under `/work/artifacts/daytona-computer-use/`, cite the artifact path, and use the
+textual observations in the final verdict. Do not send screenshots to a separate image model unless
+those variables are explicitly configured.
+
 ## References
 
 For endpoint details and request bodies, read [toolbox-computer-use.md](toolbox-computer-use.md).

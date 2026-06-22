@@ -76,6 +76,8 @@ def run_runtime_preflight(
     pi_config_dir: Path | None = None,
     sandbox_mode: str | None = None,
     computer_use: str = COMPUTER_USE_NONE,
+    image_provider: str | None = None,
+    image_model: str | None = None,
     env_audit_report: EnvHintReport | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> RuntimePreflightResult:
@@ -92,6 +94,8 @@ def run_runtime_preflight(
         pi_config_dir=pi_config_dir,
         sandbox_mode=sandbox_mode,
         computer_use=computer_use,
+        image_provider=image_provider,
+        image_model=image_model,
         env_audit_report=env_audit_report,
         event_sink=event_sink,
         emit_events=True,
@@ -113,6 +117,8 @@ def run_verify_repo(
     pi_config_dir: Path | None = None,
     sandbox_mode: str | None = None,
     computer_use: str = COMPUTER_USE_NONE,
+    image_provider: str | None = None,
+    image_model: str | None = None,
     preflight_result: RuntimePreflightResult | None = None,
     env_audit_report: EnvHintReport | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
@@ -148,6 +154,8 @@ def run_verify_repo(
             pi_config_dir=pi_config_dir,
             sandbox_mode=sandbox_mode,
             computer_use=computer_use,
+            image_provider=image_provider,
+            image_model=image_model,
             env_audit_report=env_audit_report,
             event_sink=event_sink,
             emit_events=False,
@@ -256,6 +264,8 @@ def _run_runtime_preflight(
     pi_config_dir: Path | None,
     sandbox_mode: str | None,
     computer_use: str,
+    image_provider: str | None,
+    image_model: str | None,
     env_audit_report: EnvHintReport | None,
     event_sink: EventSinkLike,
     emit_events: bool,
@@ -283,6 +293,8 @@ def _run_runtime_preflight(
         model=model,
         sandbox_mode=sandbox_mode,
         computer_use=computer_use,
+        image_provider=image_provider,
+        image_model=image_model,
         env_audit_report=env_audit_report,
     )
     profile = _profile_with_runtime_context(
@@ -294,6 +306,8 @@ def _run_runtime_preflight(
         model=model,
         agent_env=agent_env,
         pi_config_dir=pi_config_dir,
+        image_provider=image_provider,
+        image_model=image_model,
     )
     _write_runtime_preflight_artifacts(
         out_dir,
@@ -332,6 +346,8 @@ def _profile_with_runtime_context(
     model: str | None,
     agent_env: dict[str, str] | None,
     pi_config_dir: Path | None,
+    image_provider: str | None,
+    image_model: str | None,
 ) -> AppRuntimeProfile:
     agent_config = {}
     if execute_app and provider and model:
@@ -339,6 +355,14 @@ def _profile_with_runtime_context(
             "runner": "pi",
             "provider": provider,
             "model": model,
+            "pi_config_dir": str(pi_config_dir) if pi_config_dir else None,
+            "auth_env_keys": sorted((agent_env or {}).keys()),
+        }
+    image_agent_config = {}
+    if execute_app and image_provider and image_model:
+        image_agent_config = {
+            "provider": image_provider,
+            "model": image_model,
             "pi_config_dir": str(pi_config_dir) if pi_config_dir else None,
             "auth_env_keys": sorted((agent_env or {}).keys()),
         }
@@ -361,6 +385,10 @@ def _profile_with_runtime_context(
             "computer_use": preflight.get("computer_use", COMPUTER_USE_NONE),
             "preflight": preflight,
             "agent": {**dict(profile.verification.get("agent") or {}), **agent_config},
+            "image_agent": {
+                **dict(profile.verification.get("image_agent") or {}),
+                **image_agent_config,
+            },
         },
     )
 
@@ -514,6 +542,8 @@ def _environment_preflight(
     model: str | None,
     sandbox_mode: str | None,
     computer_use: str,
+    image_provider: str | None,
+    image_model: str | None,
     env_audit_report: EnvHintReport | None,
 ) -> dict[str, Any]:
     deterministic_report = collect_env_hints(profile.repo_path)
@@ -572,11 +602,16 @@ def _environment_preflight(
             "env_files are not supported for live verification; export required env vars explicitly"
         )
     profile_agent = dict(profile.verification.get("agent") or {})
+    profile_image_agent = dict(profile.verification.get("image_agent") or {})
+    configured_image_provider = image_provider or profile_image_agent.get("provider")
+    configured_image_model = image_model or profile_image_agent.get("model")
     has_agent_command = bool(
         profile.verification.get("agent_command") or profile_agent.get("command")
     )
     if execute_app and not (provider and model) and not has_agent_command:
         issues.append("live verification-agent runs require provider and model configuration")
+    if execute_app and bool(configured_image_provider) != bool(configured_image_model):
+        issues.append("image analysis requires both image provider and image model configuration")
     if execute_app and not profile.install_command:
         warnings.append("no install/update command declared")
     if execute_app and not profile.start_command:
@@ -629,6 +664,11 @@ def _environment_preflight(
             "provider": provider,
             "model": model,
             "command": bool(has_agent_command),
+        },
+        "image_agent": {
+            "configured": bool(configured_image_provider and configured_image_model),
+            "provider": configured_image_provider,
+            "model": configured_image_model,
         },
     }
 
