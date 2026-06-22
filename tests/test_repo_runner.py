@@ -54,6 +54,28 @@ def _findings_json(**kwargs) -> str:
     return json.dumps([_github_advisory_finding(**kwargs)])
 
 
+def _research_stage_response(
+    prefix: str, *, research_findings: list[dict] | None = None
+) -> str | None:
+    empty_tags = {
+        "[repo:research:hypotheses]": "research_hypotheses_json",
+        "[repo:research:attempts]": "research_attempts_json",
+        "[repo:research:primitives]": "exploit_primitives_json",
+        "[repo:research:daisy]": "daisy_chains_json",
+    }
+    if prefix in empty_tags:
+        tag = empty_tags[prefix]
+        return f"<{tag}>[]</{tag}>"
+    if prefix == "[repo:research:chains]":
+        findings_payload = json.dumps(research_findings or [])
+        return (
+            '<exploit_chains_json>[{"id":"C001","title":"Chained exploit"}]'
+            "</exploit_chains_json>"
+            f"<research_findings_json>{findings_payload}</research_findings_json>"
+        )
+    return None
+
+
 def test_extract_json_accepts_fenced_payload():
     payload = _findings_json(title="Missing auth")
     text = """\
@@ -191,6 +213,16 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
         assert kwargs["provider"] == "openai"
         assert kwargs["pi_config_dir"] is None
         prefix = kwargs["progress_prefix"]
+        research_response = _research_stage_response(
+            prefix,
+            research_findings=[
+                _github_advisory_finding(
+                    finding_id="F001", title="Chained tenant pivot", severity="critical"
+                )
+            ],
+        )
+        if research_response is not None:
+            return (research_response, None)
         if prefix == "[repo:threat]":
             return (
                 "<threat_model_markdown>\n# Threat Model\n\nAuth surface.\n</threat_model_markdown>",
@@ -205,7 +237,8 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
         if prefix == "[repo:triage]":
             return (
                 "<triage_json>"
-                '{"findings":[{"id":"F001","verdict":"confirmed"}],"summary":{"confirmed":1}}'
+                '{"findings":[{"id":"F001","verdict":"confirmed"},'
+                '{"id":"F002","verdict":"confirmed"}],"summary":{"confirmed":2}}'
                 "</triage_json>\n"
                 "<triage_markdown>\n# Triage\n\nConfirmed.\n</triage_markdown>",
                 None,
@@ -234,21 +267,37 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
 
     assert result.status == "completed"
     assert result.findings[0]["id"] == "F001"
+    assert result.findings[1]["id"] == "F002"
+    assert result.findings[1]["title"] == "Chained tenant pivot"
     assert result.advisory_report.status == "completed"
     assert (result.out_dir / "THREAT_MODEL.md").read_text().startswith("# Threat Model")
     assert (result.out_dir / "DEPENDENCY-ADVISORIES.json").exists()
     assert (result.out_dir / "DEPENDENCY-ADVISORIES.md").exists()
+    assert (result.out_dir / "RESEARCH-HYPOTHESES.json").exists()
+    assert (result.out_dir / "RESEARCH-ATTEMPTS.json").exists()
+    assert (result.out_dir / "EXPLOIT-PRIMITIVES.json").exists()
+    assert (result.out_dir / "DAISY-CHAINS.json").exists()
+    assert (result.out_dir / "EXPLOIT-CHAINS.json").exists()
+    assert (result.out_dir / "RESEARCH-FINDINGS.json").exists()
     written_finding = json.loads((result.out_dir / "VULN-FINDINGS.json").read_text())[0]
     assert written_finding["severity"] == "high"
     assert written_finding["summary"] == "Missing auth"
     assert written_finding["github_advisory"]["summary"] == "Missing auth"
+    written_findings = json.loads((result.out_dir / "VULN-FINDINGS.json").read_text())
+    assert [item["id"] for item in written_findings] == ["F001", "F002"]
     written_triage = json.loads((result.out_dir / "TRIAGE.json").read_text())
-    assert written_triage["summary"]["confirmed"] == 1
+    assert written_triage["summary"]["confirmed"] == 2
     assert written_triage["findings"][0]["github_advisory"]["summary"] == "Missing auth"
     assert written_triage["findings"][0]["files"] == ["app.ts"]
+    assert written_triage["findings"][1]["github_advisory"]["summary"] == "Chained tenant pivot"
     summary = json.loads((result.out_dir / "run-summary.json").read_text())
+    assert summary["mode"] == "static"
     assert summary["advisories"]["enabled"] is True
     assert summary["artifacts"]["dependency_advisories_json"] == "DEPENDENCY-ADVISORIES.json"
+    assert summary["artifacts"]["daisy_chains_json"] == "DAISY-CHAINS.json"
+    assert summary["autoresearch"]["enabled"] is True
+    assert summary["autoresearch"]["counts"]["research_findings"] == 1
+    assert summary["errors"] == []
     events = [json.loads(line) for line in stream.getvalue().splitlines()]
     artifacts = [event for event in events if event["type"] == "artifact_written"]
     assert any(event["data"]["name"] == "VULN-FINDINGS.json" for event in artifacts)
@@ -264,6 +313,9 @@ def test_run_repo_static_recovers_json_without_xml_tags(tmp_path, monkeypatch):
 
     async def fake_stage(**kwargs):
         prefix = kwargs["progress_prefix"]
+        research_response = _research_stage_response(prefix)
+        if research_response is not None:
+            return (research_response, None)
         if prefix == "[repo:threat]":
             return ("# Threat Model\n\nAuth surface.", None)
         if prefix == "[repo:scan]":
@@ -308,6 +360,9 @@ def test_run_repo_static_repairs_prose_only_scan_and_triage(tmp_path, monkeypatc
 
     async def fake_stage(**kwargs):
         prefix = kwargs["progress_prefix"]
+        research_response = _research_stage_response(prefix)
+        if research_response is not None:
+            return (research_response, None)
         if prefix == "[repo:threat]":
             return ("# Threat Model\n\nAuth surface.", None)
         if prefix == "[repo:scan]":

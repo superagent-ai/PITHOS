@@ -35,6 +35,16 @@ from .exec_backend import REPO_MOUNT, ExecutionBackend, create_execution_backend
 
 WORKDIR = "/work"
 DEFAULT_REPO_VOTES = 3
+RESEARCH_CONTEXT_CHAR_LIMIT = 12000
+
+_RESEARCH_JSON_TAGS = {
+    "research_hypotheses_json",
+    "research_attempts_json",
+    "exploit_primitives_json",
+    "daisy_chains_json",
+    "exploit_chains_json",
+    "research_findings_json",
+}
 
 
 @dataclass(frozen=True)
@@ -198,6 +208,8 @@ def _expected_json_shape(tag: str) -> type | None:
         return dict
     if tag == "findings_json":
         return list
+    if tag in _RESEARCH_JSON_TAGS:
+        return list
     if tag == "triage_json":
         return dict
     return None
@@ -208,6 +220,10 @@ def _matches_expected_json(value: Any, expected: type | None, tag: str) -> bool:
         return False
     if tag == "findings_json":
         return all(isinstance(item, dict) and _has_github_advisory(item) for item in value)
+    if tag == "research_findings_json":
+        return all(isinstance(item, dict) and _has_github_advisory(item) for item in value)
+    if tag in _RESEARCH_JSON_TAGS:
+        return all(isinstance(item, dict) for item in value)
     if tag == "triage_json":
         return isinstance(value.get("findings"), list)
     if tag == "env_audit_json":
@@ -275,6 +291,48 @@ def _normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
         vulnerability.setdefault("vulnerable_functions", [])
     normalized["github_advisory"] = advisory
     return normalized
+
+
+def _merge_candidate_findings(
+    base_findings: list[dict[str, Any]], research_findings: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    merged = [dict(finding) for finding in base_findings]
+    used_ids = {str(finding.get("id")) for finding in merged if finding.get("id")}
+    next_id = _next_finding_number(used_ids)
+    for finding in research_findings:
+        candidate = dict(finding)
+        finding_id = str(candidate.get("id") or "")
+        if not finding_id or finding_id in used_ids:
+            finding_id = f"F{next_id:03d}"
+            next_id += 1
+        candidate["id"] = finding_id
+        used_ids.add(finding_id)
+        merged.append(candidate)
+    return merged
+
+
+def _next_finding_number(used_ids: set[str]) -> int:
+    numbers = []
+    for finding_id in used_ids:
+        match = re.fullmatch(r"F(\d{3,})", finding_id)
+        if match:
+            numbers.append(int(match.group(1)))
+    return max(numbers, default=0) + 1
+
+
+def _research_context_summary(research: dict[str, Any]) -> str:
+    summary = {
+        "hypotheses": research.get("hypotheses", []),
+        "attempts": research.get("attempts", []),
+        "exploit_primitives": research.get("exploit_primitives", []),
+        "daisy_chains": research.get("daisy_chains", []),
+        "exploit_chains": research.get("exploit_chains", []),
+        "errors": research.get("errors", []),
+    }
+    text = json.dumps(summary, indent=2)
+    if len(text) <= RESEARCH_CONTEXT_CHAR_LIMIT:
+        return text
+    return text[:RESEARCH_CONTEXT_CHAR_LIMIT] + "\n... truncated ..."
 
 
 def _merge_triage_with_findings(
@@ -606,12 +664,345 @@ The <findings_json> tag is mandatory. If there are no candidate findings, return
 """
 
 
+def _research_hypotheses_prompt(
+    threat_model: str, findings: list[dict[str, Any]], dependency_advisory_summary: str
+) -> str:
+    return f"""\
+## Objective
+
+Generate focused exploit-research hypotheses for the repository mounted read-only at `{REPO_MOUNT}`.
+
+## Threat Model
+
+<threat_model>
+{threat_model}
+</threat_model>
+
+## Initial Candidate Findings
+
+<findings_json>
+{json.dumps(findings, indent=2)}
+</findings_json>
+
+## Dependency Advisory Context
+
+<dependency_advisory_summary>
+{dependency_advisory_summary}
+</dependency_advisory_summary>
+
+## Instructions
+
+Do not ask questions. Do not execute project code. Use static inspection only.
+
+Create hypotheses that would drive deeper research beyond single-file bug spotting. Include likely
+entry points, required attacker capabilities, trust-boundary assumptions to test, candidate files to
+inspect, and what would falsify the hypothesis. Prefer chains that could combine weaker primitives
+into meaningful impact.
+
+## Hypothesis Fields
+
+For each hypothesis, include:
+
+- id: H001, H002, ...
+- objective
+- attacker_start: unauthenticated|authenticated_user|tenant_member|tenant_admin|service_token|other
+- target_asset
+- suspected_primitives
+- candidate_files
+- evidence_to_collect
+- falsification_checks
+- priority: high|medium|low
+
+## Output Contract
+
+Return only:
+
+<research_hypotheses_json>
+[ ... JSON array ... ]
+</research_hypotheses_json>
+"""
+
+
+def _research_attempts_prompt(
+    threat_model: str,
+    findings: list[dict[str, Any]],
+    hypotheses: list[dict[str, Any]],
+    dependency_advisory_summary: str,
+) -> str:
+    return f"""\
+## Objective
+
+Investigate the exploit-research hypotheses for the repository mounted read-only at `{REPO_MOUNT}`.
+
+## Threat Model
+
+<threat_model>
+{threat_model}
+</threat_model>
+
+## Initial Candidate Findings
+
+<findings_json>
+{json.dumps(findings, indent=2)}
+</findings_json>
+
+## Research Hypotheses
+
+<research_hypotheses_json>
+{json.dumps(hypotheses, indent=2)}
+</research_hypotheses_json>
+
+## Dependency Advisory Context
+
+<dependency_advisory_summary>
+{dependency_advisory_summary}
+</dependency_advisory_summary>
+
+## Instructions
+
+Do not ask questions. Do not execute project code. Use static inspection only.
+
+For each high- or medium-priority hypothesis, inspect the relevant source paths and either identify
+concrete exploit primitives or explain why the hypothesis is blocked or falsified. Record file and
+function evidence. Look for links between primitives: one primitive may create a capability that
+enables a later step.
+
+## Attempt Fields
+
+For each attempt, include:
+
+- id: A001, A002, ...
+- hypothesis_id
+- status: supported|partially_supported|falsified|blocked
+- inspected_files
+- observed_controls
+- exploit_primitives
+- chaining_opportunities
+- blockers
+- evidence
+- residual_uncertainty
+
+## Output Contract
+
+Return only:
+
+<research_attempts_json>
+[ ... JSON array ... ]
+</research_attempts_json>
+"""
+
+
+def _exploit_primitives_prompt(
+    findings: list[dict[str, Any]], attempts: list[dict[str, Any]]
+) -> str:
+    return f"""\
+## Objective
+
+Extract concrete exploit primitives from the initial findings and research attempts for the
+repository mounted read-only at `{REPO_MOUNT}`.
+
+## Initial Candidate Findings
+
+<findings_json>
+{json.dumps(findings, indent=2)}
+</findings_json>
+
+## Research Attempts
+
+<research_attempts_json>
+{json.dumps(attempts, indent=2)}
+</research_attempts_json>
+
+## Instructions
+
+Do not ask questions. Do not execute project code. Use static inspection only.
+
+An exploit primitive is a specific attacker capability supported by source evidence, such as
+obtaining another tenant's identifier, invoking a privileged action, bypassing a webhook signature,
+writing an unsafe field, reaching an SSRF sink, or escalating a token scope. Do not include generic
+claims without concrete source evidence. Mark weak or uncertain primitives explicitly.
+
+## Primitive Fields
+
+For each primitive, include:
+
+- id: P001, P002, ...
+- source_ids: finding or attempt ids that support this primitive
+- capability_gained
+- preconditions
+- reachable_surface
+- evidence_files
+- evidence
+- confidence: high|medium|low
+- impact_if_combined
+- falsification_notes
+
+## Output Contract
+
+Return only:
+
+<exploit_primitives_json>
+[ ... JSON array ... ]
+</exploit_primitives_json>
+"""
+
+
+def _daisy_chains_prompt(
+    threat_model: str,
+    findings: list[dict[str, Any]],
+    primitives: list[dict[str, Any]],
+) -> str:
+    return f"""\
+## Objective
+
+Compose daisy-chain attack paths from exploit primitives for the repository mounted read-only at
+`{REPO_MOUNT}`.
+
+## Threat Model
+
+<threat_model>
+{threat_model}
+</threat_model>
+
+## Initial Candidate Findings
+
+<findings_json>
+{json.dumps(findings, indent=2)}
+</findings_json>
+
+## Exploit Primitives
+
+<exploit_primitives_json>
+{json.dumps(primitives, indent=2)}
+</exploit_primitives_json>
+
+## Instructions
+
+Do not ask questions. Do not execute project code. Use static inspection only.
+
+Build ordered chains where each step either uses an existing attacker capability or creates a new
+capability that enables a later step. Include blocked and falsified links when evidence is missing;
+triage needs to know which chains are real and which are only plausible. Prefer end-to-end attacker
+paths over isolated issues.
+
+## Daisy Chain Fields
+
+For each chain, include:
+
+- id: D001, D002, ...
+- title
+- attacker_start
+- ordered_steps: list of objects with primitive_id, action, capability_before, capability_after, evidence
+- prerequisites
+- blocked_links
+- falsified_links
+- resulting_impact
+- affected_assets
+- confidence: high|medium|low
+
+## Output Contract
+
+Return only:
+
+<daisy_chains_json>
+[ ... JSON array ... ]
+</daisy_chains_json>
+"""
+
+
+def _exploit_chains_prompt(
+    threat_model: str,
+    findings: list[dict[str, Any]],
+    primitives: list[dict[str, Any]],
+    daisy_chains: list[dict[str, Any]],
+) -> str:
+    return f"""\
+## Objective
+
+Synthesize exploit chains and additional high-signal findings from the autoresearch artifacts for
+the repository mounted read-only at `{REPO_MOUNT}`.
+
+## Threat Model
+
+<threat_model>
+{threat_model}
+</threat_model>
+
+## Initial Candidate Findings
+
+<findings_json>
+{json.dumps(findings, indent=2)}
+</findings_json>
+
+## Exploit Primitives
+
+<exploit_primitives_json>
+{json.dumps(primitives, indent=2)}
+</exploit_primitives_json>
+
+## Daisy Chains
+
+<daisy_chains_json>
+{json.dumps(daisy_chains, indent=2)}
+</daisy_chains_json>
+
+## Instructions
+
+Do not ask questions. Do not execute project code. Use static inspection only.
+
+Produce exploit-chain records for the strongest supported paths. Then emit any new or materially
+stronger findings as standard PITHOS finding objects. A new finding must include concrete source
+evidence and the `github_advisory` object. Do not duplicate an initial finding unless the chain
+materially changes exploitability or impact.
+
+## Exploit Chain Fields
+
+For each exploit chain, include:
+
+- id: C001, C002, ...
+- title
+- source_chain_ids
+- steps
+- evidence_files
+- exploitability
+- impact
+- confidence: high|medium|low
+- recommended_verification
+
+## Output Contract
+
+Return only:
+
+<exploit_chains_json>
+[ ... JSON array ... ]
+</exploit_chains_json>
+<research_findings_json>
+[ ... JSON array of PITHOS findings, each including github_advisory ... ]
+</research_findings_json>
+
+{_GITHUB_ADVISORY_SCHEMA}
+"""
+
+
 def _triage_prompt(
     threat_model: str,
     findings: list[dict[str, Any]],
     votes: int,
     dependency_advisory_summary: str,
+    research_context: str = "",
 ) -> str:
+    research_section = (
+        f"""\
+## Autoresearch and Daisy-Chain Context
+
+<research_context_json>
+{research_context}
+</research_context_json>
+
+"""
+        if research_context
+        else ""
+    )
     return f"""\
 ## Objective
 
@@ -629,6 +1020,7 @@ Triage the following static security findings for the repository mounted read-on
 {dependency_advisory_summary}
 </dependency_advisory_summary>
 
+{research_section}\
 ## Candidate Findings
 
 <findings_json>
@@ -684,6 +1076,42 @@ The <triage_json> tag is mandatory. If there are no findings, return
 
 def _repair_prompt(tag: str, previous_text: str, context: dict[str, Any] | None = None) -> str:
     context_text = json.dumps(context or {}, indent=2)
+    if tag in _RESEARCH_JSON_TAGS:
+        extra_schema = _GITHUB_ADVISORY_SCHEMA if tag == "research_findings_json" else ""
+        return f"""\
+## Objective
+
+The previous autoresearch stage did not emit the required machine-readable artifact.
+Reformat the previous answer into the exact artifact below.
+
+## Rules
+
+- Use only the previous answer and context.
+- Do not invent unsupported research artifacts or findings.
+- If no concrete artifact was stated, return `[]`.
+
+## Context
+
+<context_json>
+{context_text}
+</context_json>
+
+## Previous Answer
+
+<previous_answer>
+{previous_text}
+</previous_answer>
+
+## Output Contract
+
+Return only:
+
+<{tag}>
+[ ... JSON array ... ]
+</{tag}>
+
+{extra_schema}
+"""
     if tag == "env_audit_json":
         return f"""\
 ## Objective
@@ -953,6 +1381,250 @@ async def _run_stage(
     return text, error
 
 
+async def _run_research_json_stage(
+    *,
+    tag: str,
+    prompt: str,
+    provider: str,
+    model: str,
+    agent_env: dict[str, str],
+    repo_path: Path,
+    pi_config_dir: Path | None,
+    container_name: str,
+    transcript_path: Path,
+    progress_prefix: str,
+    allow_web: bool,
+    backend: ExecutionBackend,
+    event_sink: EventSinkLike,
+    repair_context: dict[str, Any],
+) -> tuple[list[dict[str, Any]], str, list[str]]:
+    text, err = await _run_stage(
+        prompt=prompt,
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        container_name=container_name,
+        transcript_path=transcript_path,
+        progress_prefix=progress_prefix,
+        primary_tag=tag,
+        allow_web=allow_web,
+        backend=backend,
+        event_sink=event_sink,
+    )
+    value, _source = _extract_json_artifact(text, tag)
+    if value is not _MISSING and isinstance(value, list):
+        errors = [f"{tag}: {err}"] if err else []
+        return value, text, errors
+
+    repair_text, repair_err = await _run_stage(
+        prompt=_repair_prompt(tag, text, repair_context),
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        container_name=f"{container_name}_repair",
+        transcript_path=transcript_path.with_name(
+            transcript_path.name.removesuffix(".jsonl") + "_repair.jsonl"
+        ),
+        progress_prefix=progress_prefix.removesuffix("]") + ":repair]",
+        primary_tag=tag,
+        allow_web=False,
+        tools=[],
+        backend=backend,
+        event_sink=event_sink,
+    )
+    repaired_value, _repaired_source = _extract_json_artifact(repair_text, tag)
+    if repaired_value is not _MISSING and isinstance(repaired_value, list):
+        errors = [f"{tag}: {item}" for item in (err, repair_err) if item]
+        return repaired_value, repair_text, errors
+
+    errors = [f"{tag}: missing or invalid artifact"]
+    if err:
+        errors.insert(0, f"{tag}: {err}")
+    if repair_err:
+        errors.insert(-1, f"{tag}_repair: {repair_err}")
+    return [], repair_text, errors
+
+
+async def _run_autoresearch(
+    *,
+    threat_model: str,
+    findings: list[dict[str, Any]],
+    dependency_advisory_summary: str,
+    provider: str,
+    model: str,
+    agent_env: dict[str, str],
+    repo_path: Path,
+    pi_config_dir: Path | None,
+    safe_repo_name: str,
+    out_dir: Path,
+    allow_web: bool,
+    backend: ExecutionBackend,
+    event_sink: EventSinkLike,
+) -> dict[str, Any]:
+    research: dict[str, Any] = {
+        "hypotheses": [],
+        "attempts": [],
+        "exploit_primitives": [],
+        "daisy_chains": [],
+        "exploit_chains": [],
+        "research_findings": [],
+        "errors": [],
+    }
+
+    hypotheses, _text, stage_errors = await _run_research_json_stage(
+        tag="research_hypotheses_json",
+        prompt=_research_hypotheses_prompt(threat_model, findings, dependency_advisory_summary),
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        container_name=f"repo_{safe_repo_name}_research_hypotheses",
+        transcript_path=out_dir / "research_hypotheses_transcript.jsonl",
+        progress_prefix="[repo:research:hypotheses]",
+        allow_web=allow_web,
+        backend=backend,
+        event_sink=event_sink,
+        repair_context={"findings": findings, "threat_model": threat_model[:4000]},
+    )
+    research["hypotheses"] = hypotheses
+    research["errors"].extend(stage_errors)
+    _write(
+        out_dir / "RESEARCH-HYPOTHESES.json",
+        json.dumps(hypotheses, indent=2),
+        event_sink=event_sink,
+        stage="repo:research:hypotheses",
+        artifact_type="research_hypotheses_json",
+    )
+
+    attempts, _text, stage_errors = await _run_research_json_stage(
+        tag="research_attempts_json",
+        prompt=_research_attempts_prompt(
+            threat_model, findings, hypotheses, dependency_advisory_summary
+        ),
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        container_name=f"repo_{safe_repo_name}_research_attempts",
+        transcript_path=out_dir / "research_attempts_transcript.jsonl",
+        progress_prefix="[repo:research:attempts]",
+        allow_web=allow_web,
+        backend=backend,
+        event_sink=event_sink,
+        repair_context={"hypotheses": hypotheses, "findings": findings},
+    )
+    research["attempts"] = attempts
+    research["errors"].extend(stage_errors)
+    _write(
+        out_dir / "RESEARCH-ATTEMPTS.json",
+        json.dumps(attempts, indent=2),
+        event_sink=event_sink,
+        stage="repo:research:attempts",
+        artifact_type="research_attempts_json",
+    )
+
+    primitives, _text, stage_errors = await _run_research_json_stage(
+        tag="exploit_primitives_json",
+        prompt=_exploit_primitives_prompt(findings, attempts),
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        container_name=f"repo_{safe_repo_name}_exploit_primitives",
+        transcript_path=out_dir / "exploit_primitives_transcript.jsonl",
+        progress_prefix="[repo:research:primitives]",
+        allow_web=allow_web,
+        backend=backend,
+        event_sink=event_sink,
+        repair_context={"attempts": attempts, "findings": findings},
+    )
+    research["exploit_primitives"] = primitives
+    research["errors"].extend(stage_errors)
+    _write(
+        out_dir / "EXPLOIT-PRIMITIVES.json",
+        json.dumps(primitives, indent=2),
+        event_sink=event_sink,
+        stage="repo:research:primitives",
+        artifact_type="exploit_primitives_json",
+    )
+
+    daisy_chains, _text, stage_errors = await _run_research_json_stage(
+        tag="daisy_chains_json",
+        prompt=_daisy_chains_prompt(threat_model, findings, primitives),
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        container_name=f"repo_{safe_repo_name}_daisy_chains",
+        transcript_path=out_dir / "daisy_chains_transcript.jsonl",
+        progress_prefix="[repo:research:daisy]",
+        allow_web=allow_web,
+        backend=backend,
+        event_sink=event_sink,
+        repair_context={"primitives": primitives, "findings": findings},
+    )
+    research["daisy_chains"] = daisy_chains
+    research["errors"].extend(stage_errors)
+    _write(
+        out_dir / "DAISY-CHAINS.json",
+        json.dumps(daisy_chains, indent=2),
+        event_sink=event_sink,
+        stage="repo:research:daisy",
+        artifact_type="daisy_chains_json",
+    )
+
+    exploit_chains, chain_text, stage_errors = await _run_research_json_stage(
+        tag="exploit_chains_json",
+        prompt=_exploit_chains_prompt(threat_model, findings, primitives, daisy_chains),
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        container_name=f"repo_{safe_repo_name}_exploit_chains",
+        transcript_path=out_dir / "exploit_chains_transcript.jsonl",
+        progress_prefix="[repo:research:chains]",
+        allow_web=allow_web,
+        backend=backend,
+        event_sink=event_sink,
+        repair_context={"primitives": primitives, "daisy_chains": daisy_chains},
+    )
+    research["exploit_chains"] = exploit_chains
+    research["errors"].extend(stage_errors)
+    _write(
+        out_dir / "EXPLOIT-CHAINS.json",
+        json.dumps(exploit_chains, indent=2),
+        event_sink=event_sink,
+        stage="repo:research:chains",
+        artifact_type="exploit_chains_json",
+    )
+
+    research_findings_value, _source = _extract_json_artifact(chain_text, "research_findings_json")
+    research_findings = (
+        _normalize_findings(research_findings_value)
+        if isinstance(research_findings_value, list)
+        else []
+    )
+    research["research_findings"] = research_findings
+    _write(
+        out_dir / "RESEARCH-FINDINGS.json",
+        json.dumps(research_findings, indent=2),
+        event_sink=event_sink,
+        stage="repo:research:chains",
+        artifact_type="research_findings_json",
+    )
+
+    return research
+
+
 async def run_repo_static(
     *,
     repo_path: Path,
@@ -1094,6 +1766,28 @@ async def run_repo_static(
         findings = findings_value
     findings = _normalize_findings(findings)
     findings_markdown = parse_xml_tag(scan_text, "findings_markdown") or scan_text
+    research = await _run_autoresearch(
+        threat_model=threat_model,
+        findings=findings,
+        dependency_advisory_summary=advisory_summary,
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        safe_repo_name=_safe_repo_name(repo_path),
+        out_dir=out_dir,
+        allow_web=allow_web,
+        backend=backend,
+        event_sink=event_sink,
+    )
+    findings = _merge_candidate_findings(findings, research["research_findings"])
+    if research["research_findings"]:
+        findings_markdown = (
+            findings_markdown.rstrip()
+            + "\n\n## Autoresearch Findings\n\n"
+            + "Additional chain-derived findings were added to `VULN-FINDINGS.json`.\n"
+        )
     _write(
         out_dir / "VULN-FINDINGS.json",
         json.dumps(findings, indent=2),
@@ -1110,7 +1804,13 @@ async def run_repo_static(
     )
 
     triage_text, err = await _run_stage(
-        prompt=_triage_prompt(threat_model, findings, votes, advisory_summary),
+        prompt=_triage_prompt(
+            threat_model,
+            findings,
+            votes,
+            advisory_summary,
+            research_context=_research_context_summary(research),
+        ),
         provider=provider,
         model=model,
         agent_env=agent_env,
@@ -1197,6 +1897,18 @@ async def run_repo_static(
             "counts": advisory_report.to_dict()["counts"],
             "errors": advisory_report.errors,
         },
+        "autoresearch": {
+            "enabled": True,
+            "counts": {
+                "hypotheses": len(research["hypotheses"]),
+                "attempts": len(research["attempts"]),
+                "exploit_primitives": len(research["exploit_primitives"]),
+                "daisy_chains": len(research["daisy_chains"]),
+                "exploit_chains": len(research["exploit_chains"]),
+                "research_findings": len(research["research_findings"]),
+            },
+            "errors": research["errors"],
+        },
         "counts": {
             "candidate_findings": len(findings),
             "triaged_findings": len(triage.get("findings", []))
@@ -1209,6 +1921,12 @@ async def run_repo_static(
             "threat_model": "THREAT_MODEL.md",
             "dependency_advisories_json": "DEPENDENCY-ADVISORIES.json",
             "dependency_advisories_markdown": "DEPENDENCY-ADVISORIES.md",
+            "research_hypotheses_json": "RESEARCH-HYPOTHESES.json",
+            "research_attempts_json": "RESEARCH-ATTEMPTS.json",
+            "exploit_primitives_json": "EXPLOIT-PRIMITIVES.json",
+            "daisy_chains_json": "DAISY-CHAINS.json",
+            "exploit_chains_json": "EXPLOIT-CHAINS.json",
+            "research_findings_json": "RESEARCH-FINDINGS.json",
             "findings_json": "VULN-FINDINGS.json",
             "findings_markdown": "VULN-FINDINGS.md",
             "triage_json": "TRIAGE.json",
@@ -1278,6 +1996,8 @@ def _run_markdown(summary: dict[str, Any]) -> str:
 - Sandbox mode: `{summary["sandbox_mode"]}`
 - Patching: disabled
 - Dependency advisories: {summary["advisories"]["counts"]["advisories"]} (`{summary["advisories"]["status"]}`)
+- Autoresearch chains: {summary["autoresearch"]["counts"]["exploit_chains"]}
+- Daisy chains: {summary["autoresearch"]["counts"]["daisy_chains"]}
 - Candidate findings: {summary["counts"]["candidate_findings"]}
 - Triaged findings: {summary["counts"]["triaged_findings"]}
 - Elapsed: {summary["elapsed_s"]:.1f}s
@@ -1287,6 +2007,12 @@ def _run_markdown(summary: dict[str, Any]) -> str:
 - `THREAT_MODEL.md`
 - `DEPENDENCY-ADVISORIES.json`
 - `DEPENDENCY-ADVISORIES.md`
+- `RESEARCH-HYPOTHESES.json`
+- `RESEARCH-ATTEMPTS.json`
+- `EXPLOIT-PRIMITIVES.json`
+- `DAISY-CHAINS.json`
+- `EXPLOIT-CHAINS.json`
+- `RESEARCH-FINDINGS.json`
 - `VULN-FINDINGS.json`
 - `VULN-FINDINGS.md`
 - `TRIAGE.json`
