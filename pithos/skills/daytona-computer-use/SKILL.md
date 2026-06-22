@@ -97,11 +97,17 @@ Then focus/invoke/set values with:
 - Any recording IDs or recording metadata used.
 - Why the live UI evidence confirms, disproves, or blocks the finding.
 
-If `PITHOS_IMAGE_PROVIDER` and `PITHOS_IMAGE_MODEL` are set, use them to run a separate Pi
-image-analysis pass over captured screenshot PNG/JPEG/WebP artifacts before deciding the verdict.
-Save that output under `/work/artifacts/daytona-computer-use/`, cite the artifact path, and use the
-textual observations in the final verdict. Do not send screenshots to a separate image model unless
-those variables are explicitly configured.
+If `PITHOS_IMAGE_PROVIDER` and `PITHOS_IMAGE_MODEL` are set, PITHOS has written
+`/work/artifacts/pithos-image-analyze.py`. After capturing screenshot PNG/JPEG/WebP artifacts, run:
+
+```bash
+python3 /work/artifacts/pithos-image-analyze.py
+```
+
+The helper sends actual screenshot bytes through Pi RPC image payloads to the configured image model
+and writes `/work/artifacts/daytona-computer-use/image-analysis.jsonl` plus `image-analysis.md`.
+Cite those artifact paths and use the textual observations in the final verdict. Do not send
+screenshots to a separate image model unless those variables are explicitly configured.
 
 ## References
 

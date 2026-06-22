@@ -946,6 +946,10 @@ class LiveAgentVerifier:
             assert app.repo_copy is not None
             assert app.root is not None
             transcript = finding_dir / "live-agent-transcript.jsonl"
+            _write_image_analysis_helper(
+                finding_dir,
+                _profile_image_agent_config(self.profile),
+            )
             if app.backend == "local":
                 local_env = _local_pi_env(
                     app,
@@ -1309,6 +1313,140 @@ def _image_agent_env(image_agent_cfg: dict[str, str] | None) -> dict[str, str]:
     return {IMAGE_PROVIDER_ENV: provider, IMAGE_MODEL_ENV: model}
 
 
+def _write_image_analysis_helper(finding_dir: Path, image_agent_cfg: dict[str, str]) -> None:
+    if not image_agent_cfg:
+        return
+    helper = finding_dir / "pithos-image-analyze.py"
+    helper.write_text(
+        """#!/usr/bin/env python3
+import base64
+import json
+import mimetypes
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def blocks_to_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\\n".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    return ""
+
+
+def discover_images(root):
+    return sorted(
+        path
+        for path in root.rglob("*")
+        if path.is_file() and path.suffix.lower() in IMAGE_EXTS
+    )
+
+
+def main():
+    provider = os.environ.get("PITHOS_IMAGE_PROVIDER")
+    model = os.environ.get("PITHOS_IMAGE_MODEL")
+    if not provider or not model:
+        raise SystemExit("PITHOS_IMAGE_PROVIDER and PITHOS_IMAGE_MODEL must both be set")
+
+    artifact_root = Path(__file__).resolve().parent
+    output_dir = artifact_root / "daytona-computer-use"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    requested = [Path(arg) for arg in sys.argv[1:]]
+    images = [path for path in requested if path.is_file()]
+    if not images:
+        images = discover_images(output_dir)
+    if not images:
+        raise SystemExit("no screenshot image artifacts found")
+
+    image_payloads = []
+    for path in images:
+        mime = mimetypes.guess_type(path.name)[0] or "image/png"
+        image_payloads.append(
+            {
+                "type": "image",
+                "data": base64.b64encode(path.read_bytes()).decode("ascii"),
+                "mimeType": mime,
+            }
+        )
+
+    prompt = (
+        "Analyze these PITHOS runtime-verification screenshots. Return concise textual "
+        "observations: visible UI state, readable text, selected/focused controls, error "
+        "messages, security-relevant evidence, and which screenshot path each observation "
+        "came from. Screenshot paths: "
+        + ", ".join(str(path) for path in images)
+    )
+    request = {
+        "id": "pithos-image-analysis",
+        "type": "prompt",
+        "message": prompt,
+        "images": image_payloads,
+    }
+    env = os.environ.copy()
+    env.setdefault("PI_OFFLINE", "1")
+    env.setdefault("PI_SKIP_VERSION_CHECK", "1")
+    env.setdefault("PI_TELEMETRY", "0")
+    proc = subprocess.Popen(
+        ["pi", "--mode", "rpc", "--provider", provider, "--model", model, "--no-session"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    proc.stdin.write(json.dumps(request) + "\\n")
+    proc.stdin.flush()
+    proc.stdin.close()
+
+    jsonl_path = output_dir / "image-analysis.jsonl"
+    markdown_path = output_dir / "image-analysis.md"
+    assistant_text = []
+    with jsonl_path.open("w", encoding="utf-8") as transcript:
+        for line in proc.stdout:
+            transcript.write(line)
+            transcript.flush()
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") == "message_end":
+                message = event.get("message") or {}
+                if message.get("role") == "assistant":
+                    text = blocks_to_text(message.get("content"))
+                    if text.strip():
+                        assistant_text.append(text.strip())
+            if event.get("type") == "agent_end":
+                break
+    if proc.poll() is None:
+        proc.terminate()
+    stderr = proc.stderr.read() if proc.stderr else ""
+    markdown = "\\n\\n".join(assistant_text).strip()
+    if not markdown:
+        markdown = "No assistant image-analysis text was produced."
+    if stderr.strip():
+        markdown += "\\n\\n## stderr\\n\\n```\\n" + stderr.strip()[:4000] + "\\n```"
+    markdown_path.write_text(markdown + "\\n", encoding="utf-8")
+    print(f"Wrote image analysis to {markdown_path}")
+
+
+if __name__ == "__main__":
+    main()
+""",
+        encoding="utf-8",
+    )
+
+
 def _strip_daytona_sandbox_credentials(env: dict[str, str]) -> None:
     for key in list(env):
         upper = key.upper()
@@ -1363,26 +1501,19 @@ def _live_agent_image_analysis_prompt(profile: AppRuntimeProfile) -> str:
 Configured image-analysis delegate:
 
 - `{IMAGE_PROVIDER_ENV}` and `{IMAGE_MODEL_ENV}` are set for this live agent.
-- After capturing screenshot PNG artifacts, run a Pi sub-call with those env vars so a
-  vision-capable model can describe the screenshots for your main verification loop.
+- PITHOS wrote `/work/artifacts/pithos-image-analyze.py`. It uses Pi RPC image payloads, not text
+  paths, so the configured vision-capable model receives the actual screenshot bytes.
+- After capturing screenshot artifacts, run the helper so the image model can describe the
+  screenshots for your main verification loop.
 - Save the JSONL/text output under `/work/artifacts/daytona-computer-use/`, for example:
 
 ```bash
 mkdir -p /work/artifacts/daytona-computer-use
-shots=$(find /work/artifacts/daytona-computer-use -type f \\( -name '*.png' -o -name '*.jpg' -o -name '*.jpeg' -o -name '*.webp' \\) | sort)
-if [ -n "$shots" ]; then
-  pi --mode json \\
-    --provider "${{{IMAGE_PROVIDER_ENV}}}" \\
-    --model "${{{IMAGE_MODEL_ENV}}}" \\
-    --tools read \\
-    --no-context-files --no-skills --no-prompt-templates --no-themes \\
-    "Analyze these PITHOS verification screenshots and return concise textual observations, visible UI state, readable text, and security-relevant evidence. Screenshot paths: $shots" \\
-    > /work/artifacts/daytona-computer-use/image-analysis.jsonl
-fi
+python3 /work/artifacts/pithos-image-analyze.py
 ```
 
-- Read the image-analysis output before deciding the runtime verdict, and cite its artifact path and
-  observations in `runtime_verdict_json.evidence`.
+- Read `/work/artifacts/daytona-computer-use/image-analysis.md` before deciding the runtime verdict,
+  and cite its artifact path and observations in `runtime_verdict_json.evidence`.
 """
 
 

@@ -55,17 +55,23 @@ def _findings_json(**kwargs) -> str:
 
 
 def _research_stage_response(
-    prefix: str, *, research_findings: list[dict] | None = None
+    prefix: str,
+    *,
+    primitives: list[dict] | None = None,
+    daisy_chains: list[dict] | None = None,
+    research_findings: list[dict] | None = None,
 ) -> str | None:
     empty_tags = {
         "[repo:research:hypotheses]": "research_hypotheses_json",
         "[repo:research:attempts]": "research_attempts_json",
-        "[repo:research:primitives]": "exploit_primitives_json",
-        "[repo:research:daisy]": "daisy_chains_json",
     }
     if prefix in empty_tags:
         tag = empty_tags[prefix]
         return f"<{tag}>[]</{tag}>"
+    if prefix == "[repo:research:primitives]":
+        return f"<exploit_primitives_json>{json.dumps(primitives or [])}</exploit_primitives_json>"
+    if prefix == "[repo:research:daisy]":
+        return f"<daisy_chains_json>{json.dumps(daisy_chains or [])}</daisy_chains_json>"
     if prefix == "[repo:research:chains]":
         findings_payload = json.dumps(research_findings or [])
         return (
@@ -245,13 +251,37 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     repo.mkdir()
     (repo / "package.json").write_text('{"scripts":{"test":"echo test"}}\n')
     (repo / "app.ts").write_text("export const ok = true;\n")
+    primitives = [
+        {
+            "id": f"P{i:03d}",
+            "confidence": "high" if i % 2 == 0 else "low",
+            "capability_gained": f"capability {i}",
+            "evidence": [f"evidence {i}"],
+        }
+        for i in range(24)
+    ]
+    daisy_chains = [
+        {
+            "id": f"D{i:03d}",
+            "title": f"Chain {i}",
+            "ordered_steps": [{"primitive_id": f"P{step:03d}"} for step in range(8)],
+        }
+        for i in range(8)
+    ]
 
     async def fake_stage(**kwargs):
         assert kwargs["provider"] == "openai"
         assert kwargs["pi_config_dir"] is None
         prefix = kwargs["progress_prefix"]
+        if prefix == "[repo:research:daisy]":
+            assert "Do not enumerate all primitive combinations." in kwargs["prompt"]
+            assert f"Return at most {repo_runner.MAX_DAISY_CHAINS} chains." in kwargs["prompt"]
+            assert "P010" in kwargs["prompt"]
+            assert "P001" not in kwargs["prompt"]
         research_response = _research_stage_response(
             prefix,
+            primitives=primitives,
+            daisy_chains=daisy_chains,
             research_findings=[
                 _github_advisory_finding(
                     finding_id="F001", title="Chained tenant pivot", severity="critical"
@@ -313,9 +343,18 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     assert (result.out_dir / "RESEARCH-HYPOTHESES.json").exists()
     assert (result.out_dir / "RESEARCH-ATTEMPTS.json").exists()
     assert (result.out_dir / "EXPLOIT-PRIMITIVES.json").exists()
+    assert (result.out_dir / "DAISY-PRIMITIVES.json").exists()
     assert (result.out_dir / "DAISY-CHAINS.json").exists()
     assert (result.out_dir / "EXPLOIT-CHAINS.json").exists()
     assert (result.out_dir / "RESEARCH-FINDINGS.json").exists()
+    assert len(json.loads((result.out_dir / "EXPLOIT-PRIMITIVES.json").read_text())) == 24
+    daisy_primitives = json.loads((result.out_dir / "DAISY-PRIMITIVES.json").read_text())
+    assert len(daisy_primitives) == repo_runner.MAX_DAISY_CHAIN_PRIMITIVES
+    assert daisy_primitives[0]["id"] == "P010"
+    written_daisy_chains = json.loads((result.out_dir / "DAISY-CHAINS.json").read_text())
+    assert len(written_daisy_chains) == repo_runner.MAX_DAISY_CHAINS
+    assert len(written_daisy_chains[0]["ordered_steps"]) == repo_runner.MAX_DAISY_CHAIN_STEPS
+    assert written_daisy_chains[0]["truncated_steps"] == 4
     written_finding = json.loads((result.out_dir / "VULN-FINDINGS.json").read_text())[0]
     assert written_finding["severity"] == "high"
     assert written_finding["summary"] == "Missing auth"
@@ -331,8 +370,13 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     assert summary["mode"] == "static"
     assert summary["advisories"]["enabled"] is True
     assert summary["artifacts"]["dependency_advisories_json"] == "DEPENDENCY-ADVISORIES.json"
+    assert summary["artifacts"]["daisy_primitives_json"] == "DAISY-PRIMITIVES.json"
     assert summary["artifacts"]["daisy_chains_json"] == "DAISY-CHAINS.json"
     assert summary["autoresearch"]["enabled"] is True
+    assert (
+        summary["autoresearch"]["counts"]["daisy_selected_primitives"]
+        == repo_runner.MAX_DAISY_CHAIN_PRIMITIVES
+    )
     assert summary["autoresearch"]["counts"]["research_findings"] == 1
     assert summary["errors"] == []
     events = [json.loads(line) for line in stream.getvalue().splitlines()]

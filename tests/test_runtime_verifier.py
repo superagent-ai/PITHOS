@@ -764,7 +764,9 @@ environment:
         assert "GPT-5.5" in prompt
         assert "/computeruse/a11y/tree" in prompt
         assert "Configured image-analysis delegate" in prompt
-        assert "image-analysis.jsonl" in prompt
+        assert "pithos-image-analyze.py" in prompt
+        assert "Pi RPC image payloads" in prompt
+        assert "image-analysis.md" in prompt
         assert "Daytona Computer Use" in kwargs["system_prompt"]
         assert "Superagent Daytona sandbox" in kwargs["system_prompt"]
         assert "enabled" in kwargs["system_prompt"]
@@ -845,6 +847,11 @@ environment:
     assert result.verdicts[0].status == "not_reproduced"
     assert summary["environment"]["computer_use"] == "daytona"
     assert summary["environment"]["image_agent"]["configured"] is True
+    helper = results / "runtime" / "F001" / "pithos-image-analyze.py"
+    assert helper.exists()
+    helper_text = helper.read_text(encoding="utf-8")
+    assert '"images": image_payloads' in helper_text
+    assert '"--mode", "rpc"' in helper_text
 
 
 def test_daytona_computer_use_continues_after_confirmed_live_agent_finding(tmp_path, monkeypatch):

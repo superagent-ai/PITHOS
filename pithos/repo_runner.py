@@ -39,6 +39,11 @@ RESEARCH_CONTEXT_CHAR_LIMIT = 12000
 RESEARCH_PROMPT_JSON_CHAR_LIMIT = 12000
 RESEARCH_PROMPT_LIST_LIMIT = 12
 RESEARCH_PROMPT_STRING_LIMIT = 1200
+MAX_DAISY_CHAIN_PRIMITIVES = 16
+MAX_DAISY_CHAINS = 5
+MAX_DAISY_CHAIN_STEPS = 4
+
+_CONFIDENCE_SCORE = {"high": 3, "medium": 2, "low": 1}
 
 _RESEARCH_JSON_TAGS = {
     "research_hypotheses_json",
@@ -383,6 +388,57 @@ def _compact_for_prompt(value: Any) -> Any:
     if isinstance(value, dict):
         return {str(key): _compact_for_prompt(item) for key, item in value.items()}
     return value
+
+
+def _rank_primitives_for_daisy_chaining(
+    primitives: list[dict[str, Any]], *, limit: int = MAX_DAISY_CHAIN_PRIMITIVES
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    ranked = sorted(
+        [primitive for primitive in primitives if isinstance(primitive, dict)],
+        key=_primitive_rank_key,
+        reverse=True,
+    )
+    selected = ranked[:limit]
+    return selected, {
+        "input_primitives": len(primitives),
+        "selected_primitives": len(selected),
+        "selection_limit": limit,
+        "omitted_primitives": max(0, len(primitives) - len(selected)),
+    }
+
+
+def _primitive_rank_key(primitive: dict[str, Any]) -> tuple[int, int, int, int]:
+    confidence = _CONFIDENCE_SCORE.get(str(primitive.get("confidence") or "").lower(), 0)
+    evidence_count = _count_nested_items(primitive.get("evidence"))
+    surface_count = _count_nested_items(primitive.get("reachable_surface"))
+    impact_signal = len(
+        str(primitive.get("impact_if_combined") or primitive.get("capability_gained") or "")
+    )
+    return (confidence, evidence_count, surface_count, impact_signal)
+
+
+def _count_nested_items(value: Any) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        return 1 if value.strip() else 0
+    if isinstance(value, list):
+        return sum(_count_nested_items(item) for item in value)
+    if isinstance(value, dict):
+        return sum(_count_nested_items(item) for item in value.values())
+    return 1
+
+
+def _bounded_daisy_chains(chains: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    bounded: list[dict[str, Any]] = []
+    for chain in chains[:MAX_DAISY_CHAINS]:
+        item = dict(chain)
+        steps = item.get("ordered_steps")
+        if isinstance(steps, list) and len(steps) > MAX_DAISY_CHAIN_STEPS:
+            item["ordered_steps"] = steps[:MAX_DAISY_CHAIN_STEPS]
+            item["truncated_steps"] = len(steps) - MAX_DAISY_CHAIN_STEPS
+        bounded.append(item)
+    return bounded
 
 
 def _merge_triage_with_findings(
@@ -930,10 +986,20 @@ Compose daisy-chain attack paths from exploit primitives for the repository moun
 
 Do not ask questions. Do not execute project code. Use static inspection only.
 
-Build ordered chains where each step either uses an existing attacker capability or creates a new
-capability that enables a later step. Include blocked and falsified links when evidence is missing;
-triage needs to know which chains are real and which are only plausible. Prefer end-to-end attacker
-paths over isolated issues.
+Build only the strongest supported ordered chains where each step either uses an existing attacker
+capability or creates a new capability that enables a later step.
+
+Hard limits:
+
+- Do not enumerate all primitive combinations.
+- Return at most {MAX_DAISY_CHAINS} chains.
+- Each chain may have at most {MAX_DAISY_CHAIN_STEPS} ordered steps.
+- Prefer high- and medium-confidence primitives with concrete evidence.
+- If no well-supported chain exists, return [].
+- Prefer missing weak/speculative chains over producing a large graph.
+
+Include blocked and falsified links only when they explain why an otherwise strong chain should be
+deprioritized. Triage needs the best supported chains, not an exhaustive search tree.
 
 ## Daisy Chain Fields
 
@@ -955,7 +1021,7 @@ For each chain, include:
 Return only:
 
 <daisy_chains_json>
-[ ... JSON array ... ]
+[ ... JSON array with at most {MAX_DAISY_CHAINS} items ... ]
 </daisy_chains_json>
 """
 
@@ -1606,9 +1672,19 @@ async def _run_autoresearch(
         artifact_type="exploit_primitives_json",
     )
 
+    daisy_primitives, daisy_selection = _rank_primitives_for_daisy_chaining(primitives)
+    research["daisy_selection"] = daisy_selection
+    _write(
+        out_dir / "DAISY-PRIMITIVES.json",
+        json.dumps(daisy_primitives, indent=2),
+        event_sink=event_sink,
+        stage="repo:research:daisy",
+        artifact_type="daisy_primitives_json",
+    )
+
     daisy_chains, _text, stage_errors = await _run_research_json_stage(
         tag="daisy_chains_json",
-        prompt=_daisy_chains_prompt(threat_model, findings, primitives),
+        prompt=_daisy_chains_prompt(threat_model, findings, daisy_primitives),
         provider=provider,
         model=model,
         agent_env=agent_env,
@@ -1620,8 +1696,9 @@ async def _run_autoresearch(
         allow_web=allow_web,
         backend=backend,
         event_sink=event_sink,
-        repair_context={"primitives": primitives, "findings": findings},
+        repair_context={"primitives": daisy_primitives, "findings": findings},
     )
+    daisy_chains = _bounded_daisy_chains(daisy_chains)
     research["daisy_chains"] = daisy_chains
     research["errors"].extend(stage_errors)
     _write(
@@ -1954,6 +2031,9 @@ async def run_repo_static(
                 "hypotheses": len(research["hypotheses"]),
                 "attempts": len(research["attempts"]),
                 "exploit_primitives": len(research["exploit_primitives"]),
+                "daisy_selected_primitives": research.get("daisy_selection", {}).get(
+                    "selected_primitives", 0
+                ),
                 "daisy_chains": len(research["daisy_chains"]),
                 "exploit_chains": len(research["exploit_chains"]),
                 "research_findings": len(research["research_findings"]),
@@ -1975,6 +2055,7 @@ async def run_repo_static(
             "research_hypotheses_json": "RESEARCH-HYPOTHESES.json",
             "research_attempts_json": "RESEARCH-ATTEMPTS.json",
             "exploit_primitives_json": "EXPLOIT-PRIMITIVES.json",
+            "daisy_primitives_json": "DAISY-PRIMITIVES.json",
             "daisy_chains_json": "DAISY-CHAINS.json",
             "exploit_chains_json": "EXPLOIT-CHAINS.json",
             "research_findings_json": "RESEARCH-FINDINGS.json",
@@ -2061,6 +2142,7 @@ def _run_markdown(summary: dict[str, Any]) -> str:
 - `RESEARCH-HYPOTHESES.json`
 - `RESEARCH-ATTEMPTS.json`
 - `EXPLOIT-PRIMITIVES.json`
+- `DAISY-PRIMITIVES.json`
 - `DAISY-CHAINS.json`
 - `EXPLOIT-CHAINS.json`
 - `RESEARCH-FINDINGS.json`
