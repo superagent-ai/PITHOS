@@ -119,6 +119,43 @@ Triage result:
     }
 
 
+def test_autoresearch_prompts_bound_large_json_payloads():
+    huge_text = "x" * 20000
+    primitives = [
+        {
+            "id": f"P{i:03d}",
+            "capability_gained": huge_text,
+            "evidence": [huge_text, huge_text],
+        }
+        for i in range(40)
+    ]
+    daisy_chains = [
+        {
+            "id": f"D{i:03d}",
+            "ordered_steps": [{"evidence": huge_text} for _ in range(20)],
+            "resulting_impact": huge_text,
+        }
+        for i in range(40)
+    ]
+
+    prompt = repo_runner._exploit_chains_prompt(
+        "Threat model\n" + huge_text,
+        [_github_advisory_finding()],
+        primitives,
+        daisy_chains,
+    )
+    repair_prompt = repo_runner._repair_prompt(
+        "exploit_chains_json",
+        huge_text,
+        {"primitives": primitives, "daisy_chains": daisy_chains},
+    )
+
+    assert len(prompt) < 60000
+    assert len(repair_prompt) < 60000
+    assert "truncated" in prompt
+    assert "truncated" in repair_prompt
+
+
 def test_run_stage_returns_assistant_text_when_tag_missing(tmp_path):
     stream = StringIO()
     sink = EventSink(stream, run_id="run-1")

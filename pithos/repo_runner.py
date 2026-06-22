@@ -36,6 +36,9 @@ from .exec_backend import REPO_MOUNT, ExecutionBackend, create_execution_backend
 WORKDIR = "/work"
 DEFAULT_REPO_VOTES = 3
 RESEARCH_CONTEXT_CHAR_LIMIT = 12000
+RESEARCH_PROMPT_JSON_CHAR_LIMIT = 12000
+RESEARCH_PROMPT_LIST_LIMIT = 12
+RESEARCH_PROMPT_STRING_LIMIT = 1200
 
 _RESEARCH_JSON_TAGS = {
     "research_hypotheses_json",
@@ -335,6 +338,53 @@ def _research_context_summary(research: dict[str, Any]) -> str:
     return text[:RESEARCH_CONTEXT_CHAR_LIMIT] + "\n... truncated ..."
 
 
+def _json_for_prompt(value: Any, *, max_chars: int = RESEARCH_PROMPT_JSON_CHAR_LIMIT) -> str:
+    compacted = _compact_for_prompt(value)
+    text = json.dumps(compacted, indent=2)
+    if len(text) <= max_chars:
+        return text
+    excerpt = text[:max_chars]
+    if isinstance(value, list):
+        fallback: Any = [
+            {
+                "_truncated": True,
+                "omitted_detail": "Prompt JSON exceeded the safe command-line budget.",
+                "excerpt": excerpt,
+            }
+        ]
+    elif isinstance(value, dict):
+        fallback = {
+            "_truncated": True,
+            "omitted_detail": "Prompt JSON exceeded the safe command-line budget.",
+            "excerpt": excerpt,
+        }
+    else:
+        fallback = str(value)[:max_chars]
+    return json.dumps(fallback, indent=2)
+
+
+def _text_for_prompt(text: str, *, max_chars: int = RESEARCH_PROMPT_JSON_CHAR_LIMIT) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + "\n... truncated ..."
+
+
+def _compact_for_prompt(value: Any) -> Any:
+    if isinstance(value, str):
+        if len(value) <= RESEARCH_PROMPT_STRING_LIMIT:
+            return value
+        return value[:RESEARCH_PROMPT_STRING_LIMIT] + "... truncated ..."
+    if isinstance(value, list):
+        compacted = [_compact_for_prompt(item) for item in value[:RESEARCH_PROMPT_LIST_LIMIT]]
+        omitted = len(value) - len(compacted)
+        if omitted > 0:
+            compacted.append({"_truncated": True, "omitted_items": omitted})
+        return compacted
+    if isinstance(value, dict):
+        return {str(key): _compact_for_prompt(item) for key, item in value.items()}
+    return value
+
+
 def _merge_triage_with_findings(
     triage: dict[str, Any], findings: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -607,7 +657,7 @@ Find up to `{max_findings}` high-signal candidate security findings.
 ## Threat Model
 
 <threat_model>
-{threat_model}
+{_text_for_prompt(threat_model)}
 </threat_model>
 
 ## Dependency Advisory Context
@@ -675,13 +725,13 @@ Generate focused exploit-research hypotheses for the repository mounted read-onl
 ## Threat Model
 
 <threat_model>
-{threat_model}
+{_text_for_prompt(threat_model)}
 </threat_model>
 
 ## Initial Candidate Findings
 
 <findings_json>
-{json.dumps(findings, indent=2)}
+{_json_for_prompt(findings)}
 </findings_json>
 
 ## Dependency Advisory Context
@@ -737,19 +787,19 @@ Investigate the exploit-research hypotheses for the repository mounted read-only
 ## Threat Model
 
 <threat_model>
-{threat_model}
+{_text_for_prompt(threat_model)}
 </threat_model>
 
 ## Initial Candidate Findings
 
 <findings_json>
-{json.dumps(findings, indent=2)}
+{_json_for_prompt(findings)}
 </findings_json>
 
 ## Research Hypotheses
 
 <research_hypotheses_json>
-{json.dumps(hypotheses, indent=2)}
+{_json_for_prompt(hypotheses)}
 </research_hypotheses_json>
 
 ## Dependency Advisory Context
@@ -804,13 +854,13 @@ repository mounted read-only at `{REPO_MOUNT}`.
 ## Initial Candidate Findings
 
 <findings_json>
-{json.dumps(findings, indent=2)}
+{_json_for_prompt(findings)}
 </findings_json>
 
 ## Research Attempts
 
 <research_attempts_json>
-{json.dumps(attempts, indent=2)}
+{_json_for_prompt(attempts)}
 </research_attempts_json>
 
 ## Instructions
@@ -861,19 +911,19 @@ Compose daisy-chain attack paths from exploit primitives for the repository moun
 ## Threat Model
 
 <threat_model>
-{threat_model}
+{_text_for_prompt(threat_model)}
 </threat_model>
 
 ## Initial Candidate Findings
 
 <findings_json>
-{json.dumps(findings, indent=2)}
+{_json_for_prompt(findings)}
 </findings_json>
 
 ## Exploit Primitives
 
 <exploit_primitives_json>
-{json.dumps(primitives, indent=2)}
+{_json_for_prompt(primitives)}
 </exploit_primitives_json>
 
 ## Instructions
@@ -925,25 +975,25 @@ the repository mounted read-only at `{REPO_MOUNT}`.
 ## Threat Model
 
 <threat_model>
-{threat_model}
+{_text_for_prompt(threat_model)}
 </threat_model>
 
 ## Initial Candidate Findings
 
 <findings_json>
-{json.dumps(findings, indent=2)}
+{_json_for_prompt(findings)}
 </findings_json>
 
 ## Exploit Primitives
 
 <exploit_primitives_json>
-{json.dumps(primitives, indent=2)}
+{_json_for_prompt(primitives)}
 </exploit_primitives_json>
 
 ## Daisy Chains
 
 <daisy_chains_json>
-{json.dumps(daisy_chains, indent=2)}
+{_json_for_prompt(daisy_chains)}
 </daisy_chains_json>
 
 ## Instructions
@@ -1011,7 +1061,7 @@ Triage the following static security findings for the repository mounted read-on
 ## Threat Model
 
 <threat_model>
-{threat_model}
+{_text_for_prompt(threat_model)}
 </threat_model>
 
 ## Dependency Advisory Context
@@ -1024,7 +1074,7 @@ Triage the following static security findings for the repository mounted read-on
 ## Candidate Findings
 
 <findings_json>
-{json.dumps(findings, indent=2)}
+{_json_for_prompt(findings)}
 </findings_json>
 
 ## Instructions
@@ -1075,7 +1125,8 @@ The <triage_json> tag is mandatory. If there are no findings, return
 
 
 def _repair_prompt(tag: str, previous_text: str, context: dict[str, Any] | None = None) -> str:
-    context_text = json.dumps(context or {}, indent=2)
+    context_text = _json_for_prompt(context or {})
+    previous_text = _text_for_prompt(previous_text)
     if tag in _RESEARCH_JSON_TAGS:
         extra_schema = _GITHUB_ADVISORY_SCHEMA if tag == "research_findings_json" else ""
         return f"""\
