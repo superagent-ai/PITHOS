@@ -699,7 +699,7 @@ Required HexStrike behavior:
 - Use HexStrike for attack-surface mapping, security-tool-assisted validation, safe in-scope checks,
   and evidence collection for exploitability, impact, and remediation.
 - If Pi does not expose a `hexstrike-ai` MCP server or tool calls fail, explicitly record that
-  HexStrike was unavailable and continue with built-in read/grep/find/bash tools.
+  HexStrike was unavailable and continue with available built-in static-inspection tools.
 
 How to use it:
 

@@ -301,6 +301,7 @@ async def run_agent_process(
     heartbeat_every: int = 25,
     progress_prefix: str | None = None,
     tools: list[str] | None = None,
+    exclude_tools: list[str] | None = None,
     system_prompt: str | None = None,
     enable_extensions: bool = True,
     skill_paths: Sequence[str] | None = None,
@@ -355,7 +356,12 @@ async def run_agent_process(
                 session_id,
                 *hermetic_flags,
             ]
-            cmd += ["--tools", ",".join(tool_list)] if tool_list else ["--no-tools"]
+            if tools is not None:
+                cmd += ["--tools", ",".join(tool_list)] if tool_list else ["--no-tools"]
+            elif exclude_tools:
+                cmd += ["--exclude-tools", ",".join(exclude_tools)]
+            else:
+                cmd += ["--tools", ",".join(tool_list)]
             if system_prompt:
                 cmd += ["--system-prompt", system_prompt]
             for skill_path in skill_paths or ():
@@ -535,6 +541,7 @@ async def run_agent(
     heartbeat_every: int = 25,
     progress_prefix: str | None = None,
     tools: list[str] | None = None,
+    exclude_tools: list[str] | None = None,
     system_prompt: str | None = None,
     enable_extensions: bool = True,
     skill_paths: Sequence[str] | None = None,
@@ -574,6 +581,7 @@ async def run_agent(
         heartbeat_every=heartbeat_every,
         progress_prefix=progress_prefix,
         tools=tools,
+        exclude_tools=exclude_tools,
         system_prompt=system_prompt,
         enable_extensions=enable_extensions,
         skill_paths=skill_paths,
