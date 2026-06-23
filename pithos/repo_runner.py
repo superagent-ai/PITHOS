@@ -2755,6 +2755,8 @@ async def _run_autoresearch(
         if isinstance(research_findings_value, list)
         else []
     )
+    if not isinstance(research_findings_value, list):
+        research["errors"].append("research_findings_json: missing or invalid artifact")
     research["research_findings"] = research_findings
     _write(
         out_dir / "RESEARCH-FINDINGS.json",

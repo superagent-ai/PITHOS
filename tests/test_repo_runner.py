@@ -347,6 +347,51 @@ def test_research_stage_skips_repair_on_resource_exhaustion(tmp_path):
     assert len(calls) == 1
 
 
+def test_autoresearch_records_missing_chain_findings_artifact(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "package.json").write_text("{}\n")
+
+    async def fake_stage(**kwargs):
+        prefix = kwargs["progress_prefix"]
+        if prefix == "[repo:research:chains]":
+            return (
+                '<exploit_chains_json>[{"id":"C001","title":"Chained exploit"}]'
+                "</exploit_chains_json>",
+                None,
+            )
+        research_response = _research_stage_response(prefix)
+        if research_response is not None:
+            return (research_response, None)
+        raise AssertionError(prefix)
+
+    monkeypatch.setattr(repo_runner, "_run_stage", fake_stage)
+
+    research = asyncio.run(
+        repo_runner._run_autoresearch(
+            threat_model="# Threat Model",
+            research_brief="# Research Brief",
+            research_seeds=repo_runner._empty_research_seeds(),
+            findings=[],
+            dependency_advisory_summary="No dependency advisories.",
+            provider="openai",
+            model="gpt-5.5",
+            agent_env={},
+            repo_path=repo,
+            pi_config_dir=None,
+            safe_repo_name="app",
+            out_dir=tmp_path / "results",
+            allow_web=False,
+            backend=repo_runner.create_execution_backend("docker"),
+            event_sink=repo_runner.NULL_EVENT_SINK,
+        )
+    )
+
+    assert research["research_findings"] == []
+    assert "research_findings_json: missing or invalid artifact" in research["errors"]
+    assert json.loads((tmp_path / "results" / "RESEARCH-FINDINGS.json").read_text()) == []
+
+
 def test_stage_system_prompt_includes_hexstrike_instructions():
     prompt = repo_runner._stage_system_prompt()
 
