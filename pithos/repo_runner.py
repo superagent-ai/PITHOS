@@ -46,6 +46,7 @@ MAX_DAISY_CHAIN_STEPS = 4
 MAX_INVARIANTS = 12
 MAX_EXECUTION_PATHS = 12
 MAX_EXECUTION_PATH_DEPTH = 7
+DEFAULT_FINDING_BREADTH_TARGET = 8
 
 _CONFIDENCE_SCORE = {"high": 3, "medium": 2, "low": 1}
 _RESOURCE_EXHAUSTION_MARKERS = (
@@ -1209,6 +1210,10 @@ def _research_context_prompt_section(research_brief: str, research_seeds: dict[s
 """
 
 
+def _finding_breadth_target(max_findings: int) -> int:
+    return max(0, min(max_findings, DEFAULT_FINDING_BREADTH_TARGET))
+
+
 def _scan_prompt(
     threat_model: str,
     max_findings: int,
@@ -1217,12 +1222,17 @@ def _scan_prompt(
     research_seeds: dict[str, Any] | None = None,
 ) -> str:
     research_section = _research_context_prompt_section(research_brief, research_seeds or {})
+    breadth_target = _finding_breadth_target(max_findings)
     return f"""\
 ## Objective
 
 Perform a static vulnerability scan of the repository mounted read-only at `{REPO_MOUNT}`.
 
-Find up to `{max_findings}` high-signal candidate security findings.
+Build a broad candidate set of security findings, up to `{max_findings}` total.
+When the repository has enough mapped attack surface, target at least `{breadth_target}` distinct
+candidate findings before triage. Do not stop after a top-3 shortlist unless fewer than three
+repo-specific candidates are supportable; if returning fewer than `{breadth_target}`, explain the
+coverage limitation in `<findings_markdown>`.
 
 ## Threat Model
 
@@ -1249,6 +1259,9 @@ server-side actions reachable by untrusted users.
 Use the first-pass research brief to prioritize mapped trust boundaries, prior-art attack patterns,
 and novel seed hypotheses before generic bug classes. Do not report prior art by itself unless source
 inspection proves repo-specific reachability or impact.
+Prefer breadth across independent attack surfaces over ranking only the three strongest issues.
+Triage will filter candidate quality later; this stage should preserve plausible, evidence-backed
+medium-signal candidates instead of prematurely discarding them.
 
 For dependency advisories, do not merely repeat CVE data. Include an advisory as a finding only
 when source inspection shows repo-specific reachability/usage evidence, or when the dependency is
@@ -3080,6 +3093,10 @@ async def run_repo_static(
         "sandbox_mode": sandbox_mode,
         "patching": False,
         "web_search": allow_web,
+        "scan_budget": {
+            "max_findings": max_findings,
+            "breadth_target": _finding_breadth_target(max_findings),
+        },
         "advisories": {
             "enabled": collect_advisories,
             "status": advisory_report.status,
@@ -3201,6 +3218,7 @@ def _run_markdown(summary: dict[str, Any]) -> str:
 - Mode: static source review only
 - Sandbox mode: `{summary["sandbox_mode"]}`
 - Patching: disabled
+- Scan budget: target {summary["scan_budget"]["breadth_target"]} / max {summary["scan_budget"]["max_findings"]}
 - Dependency advisories: {summary["advisories"]["counts"]["advisories"]} (`{summary["advisories"]["status"]}`)
 - Autoresearch chains: {summary["autoresearch"]["counts"]["exploit_chains"]}
 - Daisy chains: {summary["autoresearch"]["counts"]["daisy_chains"]}

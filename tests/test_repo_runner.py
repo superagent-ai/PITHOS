@@ -201,6 +201,14 @@ def test_autoresearch_prompts_bound_large_json_payloads():
     assert "truncated" in repair_prompt
 
 
+def test_scan_prompt_targets_broad_candidate_coverage():
+    prompt = repo_runner._scan_prompt("# Threat Model", 12, "No advisories.")
+
+    assert "up to `12` total" in prompt
+    assert "target at least `8` distinct" in prompt
+    assert "Do not stop after a top-3 shortlist" in prompt
+
+
 def test_chain_candidates_reuse_primitive_capabilities():
     candidates, metadata = repo_runner._chain_candidates_from_primitives(
         [
@@ -494,6 +502,9 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
             assert "<research_brief_markdown>" in kwargs["prompt"]
             assert "Prior art tenant bypass" in kwargs["prompt"]
             assert "<research_seeds_json>" in kwargs["prompt"]
+            assert "Build a broad candidate set" in kwargs["prompt"]
+            assert "target at least `4` distinct" in kwargs["prompt"]
+            assert "Do not stop after a top-3 shortlist" in kwargs["prompt"]
         if prefix == "[repo:research:hypotheses]":
             assert "Use `research_seeds_json.seed_hypotheses`" in kwargs["prompt"]
             assert "Prior art tenant bypass" in kwargs["prompt"]
@@ -630,6 +641,7 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     assert written_triage["findings"][1]["github_advisory"]["summary"] == "Chained tenant pivot"
     summary = json.loads((result.out_dir / "run-summary.json").read_text())
     assert summary["mode"] == "static"
+    assert summary["scan_budget"] == {"max_findings": 4, "breadth_target": 4}
     assert summary["advisories"]["enabled"] is True
     assert summary["artifacts"]["dependency_advisories_json"] == "DEPENDENCY-ADVISORIES.json"
     assert summary["artifacts"]["research_brief_markdown"] == "RESEARCH-BRIEF.md"
