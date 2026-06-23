@@ -59,6 +59,7 @@ def _research_stage_response(
     *,
     primitives: list[dict] | None = None,
     daisy_chains: list[dict] | None = None,
+    invariant_attempts: list[dict] | None = None,
     research_findings: list[dict] | None = None,
 ) -> str | None:
     empty_tags = {
@@ -87,6 +88,24 @@ def _research_stage_response(
             '"linked_seed_ids":["H001"]}],'
             '"negative_space":[]}'
             "</research_seeds_json>"
+        )
+    if prefix == "[repo:research:invariants]":
+        return (
+            "<invariants_json>"
+            '[{"id":"I001","statement":"admin actions require auth",'
+            '"invariant_type":"authorization","assets_protected":["admin action"],'
+            '"trust_boundaries":["user -> admin"],"enforcement_points":["app.ts"],'
+            '"dependent_modules":["admin_action"],"state_variables":["session"],'
+            '"break_conditions":["missing session check"],"prior_art_refs":["writeup"],'
+            '"evidence_files":["app.ts"],"depth_target":3,"confidence":"high",'
+            '"priority":"high"}]'
+            "</invariants_json>"
+        )
+    if prefix == "[repo:research:invariant-attempts]":
+        return (
+            "<invariant_attempts_json>"
+            f"{json.dumps(invariant_attempts or [{'id': 'IA001', 'invariant_id': 'I001', 'execution_path_id': 'E001', 'status': 'supported', 'depth_reached': 2, 'inspected_files': ['app.ts'], 'state_transitions_checked': ['app.ts -> admin_action'], 'candidate_breakpoints': ['app.ts'], 'observed_controls': [], 'exploit_primitives': ['missing auth'], 'chaining_opportunities': [], 'blockers': [], 'evidence': ['admin_action lacks auth'], 'residual_uncertainty': []}])}"
+            "</invariant_attempts_json>"
         )
     if prefix == "[repo:research:primitives]":
         return f"<exploit_primitives_json>{json.dumps(primitives or [])}</exploit_primitives_json>"
@@ -212,6 +231,46 @@ def test_chain_candidates_reuse_primitive_capabilities():
     assert candidates[0]["ordered_primitive_ids"] == ["P001", "P002", "P003"]
     assert candidates[0]["confidence"] == "medium"
     assert candidates[0]["evidence_files"] == ["auth.ts", "admin.ts", "export.ts"]
+
+
+def test_execution_paths_expand_invariant_architecture_edges():
+    paths, metadata = repo_runner._execution_paths_from_invariants(
+        [
+            {
+                "id": "I001",
+                "statement": "tenant token must authorize admin session",
+                "confidence": "high",
+                "priority": "high",
+                "enforcement_points": ["auth.ts"],
+                "dependent_modules": ["admin.ts"],
+                "break_conditions": ["token reused across tenant boundary"],
+            }
+        ],
+        {
+            "architecture_edges": [
+                {
+                    "source": "auth.ts",
+                    "target": "admin.ts",
+                    "trust_boundary": "tenant token -> admin session",
+                    "security_invariant": "tenant token must authorize admin session",
+                    "evidence_files": ["auth.ts", "admin.ts"],
+                },
+                {
+                    "source": "admin.ts",
+                    "target": "export.ts",
+                    "trust_boundary": "admin session -> tenant export",
+                    "security_invariant": "tenant export stays tenant scoped",
+                    "evidence_files": ["export.ts"],
+                },
+            ]
+        },
+    )
+
+    assert metadata["input_invariants"] == 1
+    assert paths[0]["invariant_id"] == "I001"
+    assert paths[0]["depth"] == 2
+    assert paths[0]["steps"][0]["module"] == "auth.ts"
+    assert paths[0]["steps"][1]["target"] == "export.ts"
 
 
 def test_run_stage_returns_assistant_text_when_tag_missing(tmp_path):
@@ -393,6 +452,16 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
         if prefix == "[repo:research:hypotheses]":
             assert "Use `research_seeds_json.seed_hypotheses`" in kwargs["prompt"]
             assert "Prior art tenant bypass" in kwargs["prompt"]
+            assert "<invariants_json>" in kwargs["prompt"]
+            assert "<execution_paths_json>" in kwargs["prompt"]
+            assert "<invariant_attempts_json>" in kwargs["prompt"]
+        if prefix == "[repo:research:invariant-attempts]":
+            assert "<invariants_json>" in kwargs["prompt"]
+            assert "<execution_paths_json>" in kwargs["prompt"]
+            assert "Trace state transitions at depth" in kwargs["prompt"]
+        if prefix == "[repo:research:primitives]":
+            assert "<invariant_attempts_json>" in kwargs["prompt"]
+            assert "Treat supported invariant attempts as high-priority" in kwargs["prompt"]
         research_response = _research_stage_response(
             prefix,
             primitives=primitives,
@@ -478,6 +547,9 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     assert (result.out_dir / "DEPENDENCY-ADVISORIES.md").exists()
     assert (result.out_dir / "RESEARCH-BRIEF.md").exists()
     assert (result.out_dir / "RESEARCH-SEEDS.json").exists()
+    assert (result.out_dir / "INVARIANTS.json").exists()
+    assert (result.out_dir / "EXECUTION-PATHS.json").exists()
+    assert (result.out_dir / "INVARIANT-ATTEMPTS.json").exists()
     assert (result.out_dir / "RESEARCH-HYPOTHESES.json").exists()
     assert (result.out_dir / "RESEARCH-ATTEMPTS.json").exists()
     assert (result.out_dir / "EXPLOIT-PRIMITIVES.json").exists()
@@ -493,6 +565,9 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     chain_candidates = json.loads((result.out_dir / "CHAIN-CANDIDATES.json").read_text())
     assert chain_candidates[0]["ordered_primitive_ids"] == ["P010", "P012", "P014"]
     assert chain_candidates[0]["confidence"] == "high"
+    execution_paths = json.loads((result.out_dir / "EXECUTION-PATHS.json").read_text())
+    assert execution_paths[0]["invariant_id"] == "I001"
+    assert execution_paths[0]["depth"] >= 1
     written_daisy_chains = json.loads((result.out_dir / "DAISY-CHAINS.json").read_text())
     assert len(written_daisy_chains) == repo_runner.MAX_DAISY_CHAINS
     assert len(written_daisy_chains[0]["ordered_steps"]) == repo_runner.MAX_DAISY_CHAIN_STEPS
@@ -514,6 +589,9 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     assert summary["artifacts"]["dependency_advisories_json"] == "DEPENDENCY-ADVISORIES.json"
     assert summary["artifacts"]["research_brief_markdown"] == "RESEARCH-BRIEF.md"
     assert summary["artifacts"]["research_seeds_json"] == "RESEARCH-SEEDS.json"
+    assert summary["artifacts"]["invariants_json"] == "INVARIANTS.json"
+    assert summary["artifacts"]["execution_paths_json"] == "EXECUTION-PATHS.json"
+    assert summary["artifacts"]["invariant_attempts_json"] == "INVARIANT-ATTEMPTS.json"
     assert summary["artifacts"]["daisy_primitives_json"] == "DAISY-PRIMITIVES.json"
     assert summary["artifacts"]["chain_candidates_json"] == "CHAIN-CANDIDATES.json"
     assert summary["artifacts"]["daisy_chains_json"] == "DAISY-CHAINS.json"
@@ -521,6 +599,9 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     assert summary["autoresearch"]["counts"]["architecture_edges"] == 1
     assert summary["autoresearch"]["counts"]["prior_art"] == 1
     assert summary["autoresearch"]["counts"]["seed_hypotheses"] == 1
+    assert summary["autoresearch"]["counts"]["invariants"] == 1
+    assert summary["autoresearch"]["counts"]["execution_paths"] >= 1
+    assert summary["autoresearch"]["counts"]["invariant_attempts"] == 1
     assert (
         summary["autoresearch"]["counts"]["daisy_selected_primitives"]
         == repo_runner.MAX_DAISY_CHAIN_PRIMITIVES

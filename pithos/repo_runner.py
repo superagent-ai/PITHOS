@@ -43,6 +43,9 @@ MAX_DAISY_CHAIN_PRIMITIVES = 16
 MAX_DAISY_CHAIN_CANDIDATES = 8
 MAX_DAISY_CHAINS = 5
 MAX_DAISY_CHAIN_STEPS = 4
+MAX_INVARIANTS = 12
+MAX_EXECUTION_PATHS = 12
+MAX_EXECUTION_PATH_DEPTH = 7
 
 _CONFIDENCE_SCORE = {"high": 3, "medium": 2, "low": 1}
 _RESOURCE_EXHAUSTION_MARKERS = (
@@ -80,6 +83,9 @@ _CHAIN_TOKEN_STOPWORDS = {
 _RESEARCH_JSON_TAGS = {
     "research_hypotheses_json",
     "research_attempts_json",
+    "invariants_json",
+    "execution_paths_json",
+    "invariant_attempts_json",
     "exploit_primitives_json",
     "chain_candidates_json",
     "daisy_chains_json",
@@ -378,6 +384,9 @@ def _next_finding_number(used_ids: set[str]) -> int:
 def _research_context_summary(research: dict[str, Any]) -> str:
     summary = {
         "research_seeds": research.get("research_seeds", {}),
+        "invariants": research.get("invariants", []),
+        "execution_paths": research.get("execution_paths", []),
+        "invariant_attempts": research.get("invariant_attempts", []),
         "hypotheses": research.get("hypotheses", []),
         "attempts": research.get("attempts", []),
         "exploit_primitives": research.get("exploit_primitives", []),
@@ -510,6 +519,176 @@ def _bounded_daisy_chains(chains: list[dict[str, Any]]) -> list[dict[str, Any]]:
             item["truncated_steps"] = len(steps) - MAX_DAISY_CHAIN_STEPS
         bounded.append(item)
     return bounded
+
+
+def _execution_paths_from_invariants(
+    invariants: list[dict[str, Any]],
+    research_seeds: dict[str, Any],
+    *,
+    limit: int = MAX_EXECUTION_PATHS,
+    max_depth: int = MAX_EXECUTION_PATH_DEPTH,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    edges = [
+        _normalise_architecture_edge(edge)
+        for edge in research_seeds.get("architecture_edges", [])
+        if isinstance(edge, dict)
+    ]
+    edges = [edge for edge in edges if edge["source"] or edge["target"]]
+    paths: list[dict[str, Any]] = []
+    for invariant in _rank_invariants(invariants)[:MAX_INVARIANTS]:
+        invariant_id = str(invariant.get("id") or f"I{len(paths) + 1:03d}")
+        invariant_terms = _chain_tokens(
+            [
+                invariant.get("statement"),
+                invariant.get("assets_protected"),
+                invariant.get("trust_boundaries"),
+                invariant.get("enforcement_points"),
+                invariant.get("dependent_modules"),
+                invariant.get("break_conditions"),
+                invariant.get("prior_art_refs"),
+            ]
+        )
+        candidate_edges = _edges_for_invariant(edges, invariant_terms)
+        if candidate_edges:
+            steps = _path_steps_from_edges(candidate_edges, max_depth=max_depth)
+        else:
+            steps = _path_steps_from_invariant(invariant, max_depth=max_depth)
+        if not steps:
+            continue
+        paths.append(
+            {
+                "id": f"E{len(paths) + 1:03d}",
+                "invariant_id": invariant_id,
+                "attacker_start": invariant.get("attacker_start") or "unknown",
+                "steps": steps,
+                "state_transitions": _unique_flattened_strings(
+                    [
+                        step.get("state_transition")
+                        or step.get("trust_boundary")
+                        or step.get("module")
+                        for step in steps
+                    ]
+                ),
+                "candidate_breakpoints": _unique_flattened_strings(
+                    [
+                        invariant.get("enforcement_points"),
+                        invariant.get("evidence_files"),
+                        [step.get("evidence_files") for step in steps],
+                    ]
+                ),
+                "required_conditions": _unique_flattened_strings(
+                    [invariant.get("preconditions"), invariant.get("required_conditions")]
+                ),
+                "break_conditions": _unique_flattened_strings(invariant.get("break_conditions")),
+                "depth": len(steps),
+                "confidence": str(invariant.get("confidence") or "medium").lower(),
+            }
+        )
+        if len(paths) >= limit:
+            break
+    return paths, {
+        "input_invariants": len(invariants),
+        "architecture_edges": len(edges),
+        "execution_paths": len(paths),
+        "selection_limit": limit,
+        "max_depth": max_depth,
+    }
+
+
+def _rank_invariants(invariants: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        [invariant for invariant in invariants if isinstance(invariant, dict)],
+        key=lambda item: (
+            _CONFIDENCE_SCORE.get(str(item.get("confidence") or "").lower(), 0),
+            _CONFIDENCE_SCORE.get(str(item.get("priority") or "").lower(), 0),
+            _count_nested_items(item.get("evidence_files")),
+            _count_nested_items(item.get("dependent_modules")),
+        ),
+        reverse=True,
+    )
+
+
+def _normalise_architecture_edge(edge: dict[str, Any]) -> dict[str, Any]:
+    source = edge.get("source") or edge.get("from") or edge.get("entrypoint") or ""
+    target = edge.get("target") or edge.get("to") or edge.get("sink") or ""
+    return {
+        "source": str(source),
+        "target": str(target),
+        "trust_boundary": edge.get("trust_boundary") or edge.get("boundary"),
+        "security_invariant": edge.get("security_invariant") or edge.get("invariant"),
+        "evidence_files": edge.get("evidence_files") or edge.get("files") or [],
+    }
+
+
+def _edges_for_invariant(
+    edges: list[dict[str, Any]], invariant_terms: set[str]
+) -> list[dict[str, Any]]:
+    if not invariant_terms:
+        return edges
+    matched = []
+    for edge in edges:
+        edge_terms = _chain_tokens(edge)
+        overlap = edge_terms & invariant_terms
+        if overlap:
+            matched.append((len(overlap), edge))
+    if not matched:
+        return edges[:MAX_EXECUTION_PATH_DEPTH]
+    return [edge for _score, edge in sorted(matched, key=lambda item: item[0], reverse=True)]
+
+
+def _path_steps_from_edges(edges: list[dict[str, Any]], *, max_depth: int) -> list[dict[str, Any]]:
+    if not edges:
+        return []
+    adjacency: dict[str, list[dict[str, Any]]] = {}
+    for edge in edges:
+        adjacency.setdefault(edge["source"], []).append(edge)
+    selected = [edges[0]]
+    visited = {edges[0]["source"], edges[0]["target"]}
+    while len(selected) < max_depth:
+        current = selected[-1]["target"]
+        next_edge = next(
+            (
+                edge
+                for edge in adjacency.get(current, [])
+                if edge["target"] not in visited or edge["target"] == ""
+            ),
+            None,
+        )
+        if next_edge is None:
+            break
+        selected.append(next_edge)
+        visited.add(next_edge["target"])
+    return [
+        {
+            "index": idx,
+            "module": edge["source"] or edge["target"],
+            "target": edge["target"],
+            "state_transition": f"{edge['source']} -> {edge['target']}".strip(),
+            "trust_boundary": edge.get("trust_boundary"),
+            "security_invariant": edge.get("security_invariant"),
+            "evidence_files": edge.get("evidence_files", []),
+        }
+        for idx, edge in enumerate(selected, start=1)
+    ]
+
+
+def _path_steps_from_invariant(
+    invariant: dict[str, Any], *, max_depth: int
+) -> list[dict[str, Any]]:
+    modules = _unique_flattened_strings(
+        [invariant.get("enforcement_points"), invariant.get("dependent_modules")]
+    )
+    return [
+        {
+            "index": idx,
+            "module": module,
+            "state_transition": f"inspect {module}",
+            "trust_boundary": None,
+            "security_invariant": invariant.get("statement"),
+            "evidence_files": invariant.get("evidence_files", []),
+        }
+        for idx, module in enumerate(modules[:max_depth], start=1)
+    ]
 
 
 def _chain_candidates_from_primitives(
@@ -1116,8 +1295,29 @@ def _research_hypotheses_prompt(
     dependency_advisory_summary: str,
     research_brief: str = "",
     research_seeds: dict[str, Any] | None = None,
+    invariants: list[dict[str, Any]] | None = None,
+    execution_paths: list[dict[str, Any]] | None = None,
+    invariant_attempts: list[dict[str, Any]] | None = None,
 ) -> str:
     research_section = _research_context_prompt_section(research_brief, research_seeds or {})
+    invariant_section = (
+        f"""\
+## Deep Invariant Context
+
+<invariants_json>
+{_json_for_prompt(invariants or [])}
+</invariants_json>
+<execution_paths_json>
+{_json_for_prompt(execution_paths or [])}
+</execution_paths_json>
+<invariant_attempts_json>
+{_json_for_prompt(invariant_attempts or [])}
+</invariant_attempts_json>
+
+"""
+        if invariants or execution_paths or invariant_attempts
+        else ""
+    )
     return f"""\
 ## Objective
 
@@ -1142,6 +1342,7 @@ Generate focused exploit-research hypotheses for the repository mounted read-onl
 </dependency_advisory_summary>
 
 {research_section}\
+{invariant_section}\
 ## Instructions
 
 Do not ask questions. Do not execute project code. Use static inspection only.
@@ -1152,6 +1353,8 @@ inspect, and what would falsify the hypothesis. Prefer chains that could combine
 into meaningful impact.
 Use `research_seeds_json.seed_hypotheses`, prior-art entries, and architecture edges as the starting
 queue. Add new hypotheses only when they follow from repo-specific evidence.
+Prioritize supported or partially supported deep-invariant attempts. Convert them into concrete
+exploit-research hypotheses without losing the invariant_id or execution_path_id context.
 
 ## Hypothesis Fields
 
@@ -1252,9 +1455,175 @@ Return only:
 """
 
 
-def _exploit_primitives_prompt(
-    findings: list[dict[str, Any]], attempts: list[dict[str, Any]]
+def _invariants_prompt(
+    threat_model: str,
+    research_brief: str,
+    research_seeds: dict[str, Any],
+    dependency_advisory_summary: str,
 ) -> str:
+    return f"""\
+## Objective
+
+Extract deep security invariants for the repository mounted read-only at `{REPO_MOUNT}`.
+An invariant is a property that must remain true across interacting modules, state transitions,
+trust boundaries, callbacks, workers, and third-party integrations.
+
+## Threat Model
+
+<threat_model>
+{_text_for_prompt(threat_model)}
+</threat_model>
+
+## First-Pass Research Brief
+
+<research_brief_markdown>
+{_text_for_prompt(research_brief)}
+</research_brief_markdown>
+
+<research_seeds_json>
+{_json_for_prompt(research_seeds)}
+</research_seeds_json>
+
+## Dependency Advisory Context
+
+<dependency_advisory_summary>
+{dependency_advisory_summary}
+</dependency_advisory_summary>
+
+## Instructions
+
+Do not ask questions. Do not execute project code. Use static inspection only.
+
+Identify invariants that could break only after tracing multiple interactions. Prefer tenant, auth,
+authorization, session, token, webhook, billing, storage, queue/worker, OAuth/SSO, RLS/service-role,
+and third-party callback invariants. Tie every invariant to enforcement points, dependent modules,
+state variables, prior-art patterns, and break conditions.
+
+## Invariant Fields
+
+For each invariant, include:
+
+- id: I001, I002, ...
+- statement
+- invariant_type
+- assets_protected
+- trust_boundaries
+- enforcement_points
+- dependent_modules
+- state_variables
+- break_conditions
+- prior_art_refs
+- evidence_files
+- depth_target: 1-7
+- confidence: high|medium|low
+- priority: high|medium|low
+
+## Output Contract
+
+Return only:
+
+<invariants_json>
+[ ... JSON array with at most {MAX_INVARIANTS} items ... ]
+</invariants_json>
+"""
+
+
+def _invariant_attempts_prompt(
+    threat_model: str,
+    research_brief: str,
+    research_seeds: dict[str, Any],
+    invariants: list[dict[str, Any]],
+    execution_paths: list[dict[str, Any]],
+) -> str:
+    return f"""\
+## Objective
+
+Investigate bounded execution paths for deep invariant breakage in the repository mounted read-only at
+`{REPO_MOUNT}`.
+
+## Threat Model
+
+<threat_model>
+{_text_for_prompt(threat_model)}
+</threat_model>
+
+## First-Pass Research Brief
+
+<research_brief_markdown>
+{_text_for_prompt(research_brief)}
+</research_brief_markdown>
+
+<research_seeds_json>
+{_json_for_prompt(research_seeds)}
+</research_seeds_json>
+
+## Invariants
+
+<invariants_json>
+{_json_for_prompt(invariants)}
+</invariants_json>
+
+## Deterministic Execution Paths
+
+<execution_paths_json>
+{_json_for_prompt(execution_paths)}
+</execution_paths_json>
+
+## Instructions
+
+Do not ask questions. Do not execute project code. Use static inspection only.
+
+Use only the provided invariants and execution paths as the work queue. Inspect the concrete files and
+symbols needed to support or falsify each path. Trace state transitions at depth: how identity,
+tenant, role, token, balance, ownership, webhook authenticity, or service authority changes across
+modules. Do not redo broad mapping.
+
+## Attempt Fields
+
+For each attempt, include:
+
+- id: IA001, IA002, ...
+- invariant_id
+- execution_path_id
+- status: supported|partially_supported|falsified|blocked
+- depth_reached
+- inspected_files
+- state_transitions_checked
+- candidate_breakpoints
+- observed_controls
+- exploit_primitives
+- chaining_opportunities
+- blockers
+- evidence
+- residual_uncertainty
+
+## Output Contract
+
+Return only:
+
+<invariant_attempts_json>
+[ ... JSON array ... ]
+</invariant_attempts_json>
+"""
+
+
+def _exploit_primitives_prompt(
+    findings: list[dict[str, Any]],
+    attempts: list[dict[str, Any]],
+    invariant_attempts: list[dict[str, Any]] | None = None,
+) -> str:
+    invariant_attempts_section = (
+        f"""\
+## Deep Invariant Attempts
+
+<invariant_attempts_json>
+{_json_for_prompt(invariant_attempts)}
+</invariant_attempts_json>
+
+"""
+        if invariant_attempts
+        else ""
+    )
     return f"""\
 ## Objective
 
@@ -1273,6 +1642,7 @@ repository mounted read-only at `{REPO_MOUNT}`.
 {_json_for_prompt(attempts)}
 </research_attempts_json>
 
+{invariant_attempts_section}\
 ## Instructions
 
 Do not ask questions. Do not execute project code. Use static inspection only.
@@ -1281,6 +1651,8 @@ An exploit primitive is a specific attacker capability supported by source evide
 obtaining another tenant's identifier, invoking a privileged action, bypassing a webhook signature,
 writing an unsafe field, reaching an SSRF sink, or escalating a token scope. Do not include generic
 claims without concrete source evidence. Mark weak or uncertain primitives explicitly.
+Treat supported invariant attempts as high-priority sources for exploit primitives. Preserve
+invariant_id and execution_path_id in `source_ids` when relevant.
 
 ## Primitive Fields
 
@@ -2092,6 +2464,9 @@ async def _run_autoresearch(
     research: dict[str, Any] = {
         "research_brief": research_brief,
         "research_seeds": research_seeds,
+        "invariants": [],
+        "execution_paths": [],
+        "invariant_attempts": [],
         "hypotheses": [],
         "attempts": [],
         "exploit_primitives": [],
@@ -2102,6 +2477,84 @@ async def _run_autoresearch(
         "errors": list(research_brief_errors or []),
     }
 
+    invariants, _text, stage_errors = await _run_research_json_stage(
+        tag="invariants_json",
+        prompt=_invariants_prompt(
+            threat_model,
+            research_brief,
+            research_seeds,
+            dependency_advisory_summary,
+        ),
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        container_name=f"repo_{safe_repo_name}_invariants",
+        transcript_path=out_dir / "invariants_transcript.jsonl",
+        progress_prefix="[repo:research:invariants]",
+        allow_web=allow_web,
+        backend=backend,
+        event_sink=event_sink,
+        repair_context={"research_seeds": research_seeds, "threat_model": threat_model[:4000]},
+    )
+    invariants = _rank_invariants(invariants)[:MAX_INVARIANTS]
+    research["invariants"] = invariants
+    research["errors"].extend(stage_errors)
+    _write(
+        out_dir / "INVARIANTS.json",
+        json.dumps(invariants, indent=2),
+        event_sink=event_sink,
+        stage="repo:research:invariants",
+        artifact_type="invariants_json",
+    )
+
+    execution_paths, execution_path_selection = _execution_paths_from_invariants(
+        invariants,
+        research_seeds,
+    )
+    research["execution_paths"] = execution_paths
+    research["execution_path_selection"] = execution_path_selection
+    _write(
+        out_dir / "EXECUTION-PATHS.json",
+        json.dumps(execution_paths, indent=2),
+        event_sink=event_sink,
+        stage="repo:research:paths",
+        artifact_type="execution_paths_json",
+    )
+
+    invariant_attempts, _text, stage_errors = await _run_research_json_stage(
+        tag="invariant_attempts_json",
+        prompt=_invariant_attempts_prompt(
+            threat_model,
+            research_brief,
+            research_seeds,
+            invariants,
+            execution_paths,
+        ),
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        container_name=f"repo_{safe_repo_name}_invariant_attempts",
+        transcript_path=out_dir / "invariant_attempts_transcript.jsonl",
+        progress_prefix="[repo:research:invariant-attempts]",
+        allow_web=allow_web,
+        backend=backend,
+        event_sink=event_sink,
+        repair_context={"invariants": invariants, "execution_paths": execution_paths},
+    )
+    research["invariant_attempts"] = invariant_attempts
+    research["errors"].extend(stage_errors)
+    _write(
+        out_dir / "INVARIANT-ATTEMPTS.json",
+        json.dumps(invariant_attempts, indent=2),
+        event_sink=event_sink,
+        stage="repo:research:invariant-attempts",
+        artifact_type="invariant_attempts_json",
+    )
+
     hypotheses, _text, stage_errors = await _run_research_json_stage(
         tag="research_hypotheses_json",
         prompt=_research_hypotheses_prompt(
@@ -2110,6 +2563,9 @@ async def _run_autoresearch(
             dependency_advisory_summary,
             research_brief,
             research_seeds,
+            invariants,
+            execution_paths,
+            invariant_attempts,
         ),
         provider=provider,
         model=model,
@@ -2122,7 +2578,13 @@ async def _run_autoresearch(
         allow_web=allow_web,
         backend=backend,
         event_sink=event_sink,
-        repair_context={"findings": findings, "threat_model": threat_model[:4000]},
+        repair_context={
+            "findings": findings,
+            "invariants": invariants,
+            "execution_paths": execution_paths,
+            "invariant_attempts": invariant_attempts,
+            "threat_model": threat_model[:4000],
+        },
     )
     research["hypotheses"] = hypotheses
     research["errors"].extend(stage_errors)
@@ -2155,7 +2617,11 @@ async def _run_autoresearch(
         allow_web=allow_web,
         backend=backend,
         event_sink=event_sink,
-        repair_context={"hypotheses": hypotheses, "findings": findings},
+        repair_context={
+            "hypotheses": hypotheses,
+            "findings": findings,
+            "invariant_attempts": invariant_attempts,
+        },
     )
     research["attempts"] = attempts
     research["errors"].extend(stage_errors)
@@ -2169,7 +2635,7 @@ async def _run_autoresearch(
 
     primitives, _text, stage_errors = await _run_research_json_stage(
         tag="exploit_primitives_json",
-        prompt=_exploit_primitives_prompt(findings, attempts),
+        prompt=_exploit_primitives_prompt(findings, attempts, invariant_attempts),
         provider=provider,
         model=model,
         agent_env=agent_env,
@@ -2181,7 +2647,11 @@ async def _run_autoresearch(
         allow_web=allow_web,
         backend=backend,
         event_sink=event_sink,
-        repair_context={"attempts": attempts, "findings": findings},
+        repair_context={
+            "attempts": attempts,
+            "invariant_attempts": invariant_attempts,
+            "findings": findings,
+        },
     )
     research["exploit_primitives"] = primitives
     research["errors"].extend(stage_errors)
@@ -2620,6 +3090,9 @@ async def run_repo_static(
                 "architecture_edges": len(research_seeds.get("architecture_edges", [])),
                 "prior_art": len(research_seeds.get("prior_art", [])),
                 "seed_hypotheses": len(research_seeds.get("seed_hypotheses", [])),
+                "invariants": len(research.get("invariants", [])),
+                "execution_paths": len(research.get("execution_paths", [])),
+                "invariant_attempts": len(research.get("invariant_attempts", [])),
                 "hypotheses": len(research["hypotheses"]),
                 "attempts": len(research["attempts"]),
                 "exploit_primitives": len(research["exploit_primitives"]),
@@ -2647,6 +3120,9 @@ async def run_repo_static(
             "dependency_advisories_markdown": "DEPENDENCY-ADVISORIES.md",
             "research_brief_markdown": "RESEARCH-BRIEF.md",
             "research_seeds_json": "RESEARCH-SEEDS.json",
+            "invariants_json": "INVARIANTS.json",
+            "execution_paths_json": "EXECUTION-PATHS.json",
+            "invariant_attempts_json": "INVARIANT-ATTEMPTS.json",
             "research_hypotheses_json": "RESEARCH-HYPOTHESES.json",
             "research_attempts_json": "RESEARCH-ATTEMPTS.json",
             "exploit_primitives_json": "EXPLOIT-PRIMITIVES.json",
@@ -2737,6 +3213,9 @@ def _run_markdown(summary: dict[str, Any]) -> str:
 - `DEPENDENCY-ADVISORIES.md`
 - `RESEARCH-BRIEF.md`
 - `RESEARCH-SEEDS.json`
+- `INVARIANTS.json`
+- `EXECUTION-PATHS.json`
+- `INVARIANT-ATTEMPTS.json`
 - `RESEARCH-HYPOTHESES.json`
 - `RESEARCH-ATTEMPTS.json`
 - `EXPLOIT-PRIMITIVES.json`
