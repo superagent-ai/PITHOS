@@ -79,14 +79,8 @@ def test_docker_backend_preserves_container_mount_and_tools(tmp_path, monkeypatc
         ("/host/auth.json", "/root/.pi/agent/auth.json"),
     ]
     assert calls["agent_kwargs"]["container"] == "container"
-    assert calls["agent_kwargs"]["tools"] == [
-        "read",
-        "grep",
-        "find",
-        "ls",
-        "firecrawl_search",
-        "firecrawl_scrape",
-    ]
+    assert calls["agent_kwargs"]["tools"] is None
+    assert calls["agent_kwargs"]["exclude_tools"] == ["write", "edit"]
     assert calls["agent_kwargs"]["enable_extensions"] is True
     assert calls["agent_kwargs"]["event_sink"] is sink
     assert calls["rm"] == "container"
@@ -132,6 +126,7 @@ def test_local_backend_invokes_pi_without_docker(tmp_path, monkeypatch):
     assert calls["kwargs"]["provider"] == "openai"
     assert calls["kwargs"]["model"] == "gpt-5.5"
     assert calls["kwargs"]["tools"] == ["read"]
+    assert calls["kwargs"]["exclude_tools"] is None
     assert calls["kwargs"]["enable_extensions"] is True
     assert calls["kwargs"]["env"]["OPENAI_API_KEY"] == "key"
     assert calls["kwargs"]["env"]["PI_OFFLINE"] == "1"

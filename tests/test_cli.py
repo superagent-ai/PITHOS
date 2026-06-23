@@ -312,6 +312,8 @@ def test_run_passes_live_verification_flags(tmp_path, monkeypatch):
         assert kwargs["model"] == "claude-sonnet-4-5"
         assert kwargs["sandbox_mode"] == "docker"
         assert kwargs["computer_use"] == "daytona"
+        assert kwargs["image_provider"] == "openai"
+        assert kwargs["image_model"] == "gpt-4o"
         return PreflightResult()
 
     def fake_verify(**kwargs):
@@ -324,6 +326,8 @@ def test_run_passes_live_verification_flags(tmp_path, monkeypatch):
         assert kwargs["model"] == "claude-sonnet-4-5"
         assert kwargs["sandbox_mode"] == "docker"
         assert kwargs["computer_use"] == "daytona"
+        assert kwargs["image_provider"] == "openai"
+        assert kwargs["image_model"] == "gpt-4o"
         assert kwargs["preflight_result"].out_dir == triage_dir / "verify"
         return VerifyResult()
 
@@ -349,6 +353,10 @@ def test_run_passes_live_verification_flags(tmp_path, monkeypatch):
             str(profile),
             "--computer-use",
             "daytona",
+            "--image-provider",
+            "openai",
+            "--image-model",
+            "gpt-4o",
             "--finding-id",
             "F001",
             "--finding-id",

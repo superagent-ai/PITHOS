@@ -160,6 +160,36 @@ def test_run_agent_process_message_guard_blocks_session(tmp_path, monkeypatch):
     )
 
 
+def test_run_agent_process_can_exclude_tools_without_tool_allowlist(tmp_path, monkeypatch):
+    events = [
+        {"type": "session", "id": "session-1"},
+        {"type": "agent_end", "status": "ok"},
+    ]
+    captured = {}
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        captured["args"] = args
+        return FakeProcess(events)
+
+    monkeypatch.setattr(agent.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    asyncio.run(
+        agent.run_agent_process(
+            "inspect",
+            command_prefix=["pi"],
+            provider="openai",
+            model="gpt-5.5",
+            transcript_path=str(tmp_path / "transcript.jsonl"),
+            exclude_tools=["write", "edit"],
+        )
+    )
+
+    args = list(captured["args"])
+    assert "--tools" not in args
+    assert "--exclude-tools" in args
+    assert args[args.index("--exclude-tools") + 1] == "write,edit"
+
+
 def test_run_agent_process_loads_explicit_skills_with_discovery_disabled(tmp_path, monkeypatch):
     events = [
         {"type": "session", "id": "session-1"},

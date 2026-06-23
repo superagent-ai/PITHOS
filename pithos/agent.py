@@ -296,11 +296,12 @@ async def run_agent_process(
     session_dir: str = SESSION_DIR,
     cwd: str | None = None,
     env: dict[str, str] | None = None,
-    max_resume_attempts: int = 20,
+    max_resume_attempts: int = 3,
     transcript_path: str | None = None,
     heartbeat_every: int = 25,
     progress_prefix: str | None = None,
     tools: list[str] | None = None,
+    exclude_tools: list[str] | None = None,
     system_prompt: str | None = None,
     enable_extensions: bool = True,
     skill_paths: Sequence[str] | None = None,
@@ -355,7 +356,12 @@ async def run_agent_process(
                 session_id,
                 *hermetic_flags,
             ]
-            cmd += ["--tools", ",".join(tool_list)] if tool_list else ["--no-tools"]
+            if tools is not None:
+                cmd += ["--tools", ",".join(tool_list)] if tool_list else ["--no-tools"]
+            elif exclude_tools:
+                cmd += ["--exclude-tools", ",".join(exclude_tools)]
+            else:
+                cmd += ["--tools", ",".join(tool_list)]
             if system_prompt:
                 cmd += ["--system-prompt", system_prompt]
             for skill_path in skill_paths or ():
@@ -497,9 +503,8 @@ async def run_agent_process(
                         stage=stage,
                     )
                     return result
-                # Backoff then resume. Cap at 300s — a sustained 5xx burst can
-                # outlast shorter caps; 20 attempts × 300s ≈ 1h retry budget,
-                # proportionate to overnight runs.
+                # Backoff then resume. Keep the cap modest so non-transient
+                # failures like disk exhaustion do not keep writing transcripts.
                 backoff = min(2**attempt, 300)
                 event_sink.emit(
                     "agent_retry",
@@ -531,11 +536,12 @@ async def run_agent(
     container: str,
     provider: str,
     model: str,
-    max_resume_attempts: int = 20,
+    max_resume_attempts: int = 3,
     transcript_path: str | None = None,
     heartbeat_every: int = 25,
     progress_prefix: str | None = None,
     tools: list[str] | None = None,
+    exclude_tools: list[str] | None = None,
     system_prompt: str | None = None,
     enable_extensions: bool = True,
     skill_paths: Sequence[str] | None = None,
@@ -575,6 +581,7 @@ async def run_agent(
         heartbeat_every=heartbeat_every,
         progress_prefix=progress_prefix,
         tools=tools,
+        exclude_tools=exclude_tools,
         system_prompt=system_prompt,
         enable_extensions=enable_extensions,
         skill_paths=skill_paths,

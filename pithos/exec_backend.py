@@ -15,7 +15,7 @@ from .agent import parse_xml_tag, run_agent, run_agent_process
 from .events import NULL_EVENT_SINK, EventSinkLike
 
 REPO_MOUNT = "/repo"
-DEFAULT_STATIC_TOOLS = ["read", "grep", "find", "ls"]
+DEFAULT_STATIC_EXCLUDE_TOOLS = ["write", "edit"]
 SANDBOX_MODES = ("docker", "local")
 
 
@@ -36,8 +36,10 @@ class ExecutionBackend(Protocol):
         progress_prefix: str,
         primary_tag: str,
         system_prompt: str,
+        max_resume_attempts: int = 3,
         allow_web: bool = False,
         tools: list[str] | None = None,
+        exclude_tools: list[str] | None = None,
         event_sink: EventSinkLike = NULL_EVENT_SINK,
     ) -> tuple[str, str | None]: ...
 
@@ -61,8 +63,10 @@ class DockerExecutionBackend:
         progress_prefix: str,
         primary_tag: str,
         system_prompt: str,
+        max_resume_attempts: int = 3,
         allow_web: bool = False,
         tools: list[str] | None = None,
+        exclude_tools: list[str] | None = None,
         event_sink: EventSinkLike = NULL_EVENT_SINK,
     ) -> tuple[str, str | None]:
         image = agent_image.ensure_base(with_firecrawl=allow_web)
@@ -83,7 +87,9 @@ class DockerExecutionBackend:
                 model=model,
                 transcript_path=str(transcript_path),
                 progress_prefix=progress_prefix,
-                tools=_stage_tools(tools, allow_web=allow_web),
+                max_resume_attempts=max_resume_attempts,
+                tools=tools,
+                exclude_tools=_stage_exclude_tools(tools, exclude_tools),
                 system_prompt=system_prompt,
                 enable_extensions=True,
                 event_sink=event_sink,
@@ -116,8 +122,10 @@ class LocalExecutionBackend:
         progress_prefix: str,
         primary_tag: str,
         system_prompt: str,
+        max_resume_attempts: int = 3,
         allow_web: bool = False,
         tools: list[str] | None = None,
+        exclude_tools: list[str] | None = None,
         event_sink: EventSinkLike = NULL_EVENT_SINK,
     ) -> tuple[str, str | None]:
         del stage_name
@@ -149,7 +157,9 @@ class LocalExecutionBackend:
                 env=env,
                 transcript_path=str(transcript_path),
                 progress_prefix=progress_prefix,
-                tools=_stage_tools(tools, allow_web=allow_web),
+                max_resume_attempts=max_resume_attempts,
+                tools=tools,
+                exclude_tools=_stage_exclude_tools(tools, exclude_tools),
                 system_prompt=_localize_repo_path(system_prompt, repo_copy),
                 enable_extensions=True,
                 event_sink=event_sink,
@@ -165,11 +175,12 @@ def create_execution_backend(mode: str) -> ExecutionBackend:
     raise ValueError(f"unsupported sandbox mode: {mode}")
 
 
-def _stage_tools(tools: list[str] | None, *, allow_web: bool) -> list[str]:
-    stage_tools = list(tools) if tools is not None else list(DEFAULT_STATIC_TOOLS)
-    if allow_web and tools is None:
-        stage_tools += ["firecrawl_search", "firecrawl_scrape"]
-    return stage_tools
+def _stage_exclude_tools(
+    tools: list[str] | None, exclude_tools: list[str] | None
+) -> list[str] | None:
+    if tools is not None:
+        return None
+    return list(exclude_tools) if exclude_tools is not None else list(DEFAULT_STATIC_EXCLUDE_TOOLS)
 
 
 def _stage_output(result, primary_tag: str) -> tuple[str, str | None]:

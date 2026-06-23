@@ -14,7 +14,13 @@ import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .computer_use import COMPUTER_USE_ENV, COMPUTER_USE_MODES, normalize_computer_use_mode
+from .computer_use import (
+    COMPUTER_USE_ENV,
+    COMPUTER_USE_MODES,
+    IMAGE_MODEL_ENV,
+    IMAGE_PROVIDER_ENV,
+    normalize_computer_use_mode,
+)
 from .events import event_mode_from_env, make_event_sink
 from .exec_backend import SANDBOX_MODES
 from .env_discovery import env_hint_report_from_agent_audit
@@ -176,6 +182,22 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     p_run.add_argument(
+        "--image-provider",
+        default=os.environ.get(IMAGE_PROVIDER_ENV),
+        help=(
+            "Optional Pi provider for screenshot/image analysis when the main verifier "
+            f"model is text-only; defaults to ${IMAGE_PROVIDER_ENV}"
+        ),
+    )
+    p_run.add_argument(
+        "--image-model",
+        default=os.environ.get(IMAGE_MODEL_ENV),
+        help=(
+            "Optional Pi model for screenshot/image analysis when the main verifier "
+            f"model is text-only; defaults to ${IMAGE_MODEL_ENV}"
+        ),
+    )
+    p_run.add_argument(
         "--execute-app",
         action="store_true",
         help="Enable live verification in a disposable runtime environment",
@@ -306,6 +328,27 @@ def _cmd_run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    image_provider = args.image_provider
+    image_model = args.image_model
+    if bool(image_provider) != bool(image_model):
+        print(
+            "error: configure both --image-provider and --image-model, or neither",
+            file=sys.stderr,
+        )
+        return 1
+    if image_provider and image_model:
+        image_env, image_auth_error = _resolve_agent_env(image_provider, pi_config_dir)
+        if image_auth_error:
+            print(image_auth_error, file=sys.stderr)
+            return 1
+        if not _provider_auth_status(image_provider, pi_config_dir):
+            print(
+                f"error: no Pi auth found for image provider {image_provider!r}. "
+                "Set the provider API key env var or pass --pi-config-dir with matching auth.json/models.json.",
+                file=sys.stderr,
+            )
+            return 1
+        agent_env = {**agent_env, **image_env}
 
     try:
         source = resolve_repo_source(args.repo, cache_dir=args.repo_cache_dir, ref=args.ref)
@@ -332,6 +375,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "web": allow_web,
             "execute_app": args.execute_app,
             "computer_use": computer_use,
+            "image_provider": image_provider,
+            "image_model": image_model,
             "results_dir": str(args.results_dir),
         },
     )
@@ -350,6 +395,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     print(f"  web:         {allow_web}", file=out)
     print(f"  live verify: {args.execute_app}", file=out)
     print(f"  computer use:{computer_use:>7}", file=out)
+    if image_provider and image_model:
+        print(f"  image model: {image_provider}/{image_model}", file=out)
     print(f"  results:     {args.results_dir}", file=out)
     print(file=out)
 
@@ -387,6 +434,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 pi_config_dir=pi_config_dir,
                 sandbox_mode=args.sandbox_mode,
                 computer_use=computer_use,
+                image_provider=image_provider,
+                image_model=image_model,
                 env_audit_report=env_audit_report,
                 event_sink=event_sink,
             )
@@ -421,6 +470,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             pi_config_dir=pi_config_dir,
             sandbox_mode=args.sandbox_mode,
             computer_use=computer_use,
+            image_provider=image_provider,
+            image_model=image_model,
             preflight_result=runtime_preflight,
             env_audit_report=env_audit_report,
             event_sink=event_sink,

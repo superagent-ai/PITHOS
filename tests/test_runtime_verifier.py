@@ -8,7 +8,12 @@ import sys
 from types import SimpleNamespace
 
 from pithos import runtime_plugins
-from pithos.computer_use import VERIFIER_MODEL_ENV, VERIFIER_PROVIDER_ENV
+from pithos.computer_use import (
+    IMAGE_MODEL_ENV,
+    IMAGE_PROVIDER_ENV,
+    VERIFIER_MODEL_ENV,
+    VERIFIER_PROVIDER_ENV,
+)
 from pithos.events import EventSink
 from pithos.env_discovery import env_hint_report_from_agent_audit
 from pithos.runtime_artifacts import RuntimeFinding
@@ -283,6 +288,34 @@ def test_runtime_preflight_records_daytona_computer_use(tmp_path):
     assert "/computeruse/a11y/tree" in result.preflight["computer_use_daytona"]["safe_api_paths"]
     assert "/computeruse/stop" in result.preflight["computer_use_daytona"]["forbidden_api_paths"]
     assert result.profile.verification["computer_use"] == "daytona"
+
+
+def test_runtime_preflight_records_image_agent_config(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    out_dir = tmp_path / "results" / "app" / "run" / "verify"
+
+    result = run_runtime_preflight(
+        repo_path=repo,
+        results_dir=out_dir,
+        execute_app=True,
+        allow_inferred_runtime=True,
+        provider="test-provider",
+        model="test-model",
+        sandbox_mode="local",
+        computer_use="daytona",
+        image_provider="openai",
+        image_model="gpt-4o",
+    )
+
+    assert result.preflight["ready"] is True
+    assert result.preflight["image_agent"] == {
+        "configured": True,
+        "provider": "openai",
+        "model": "gpt-4o",
+    }
+    assert result.profile.verification["image_agent"]["provider"] == "openai"
+    assert result.profile.verification["image_agent"]["model"] == "gpt-4o"
 
 
 def test_runtime_preflight_rejects_daytona_without_local_runtime(tmp_path):
@@ -730,6 +763,10 @@ environment:
         assert "visible terminal" in prompt
         assert "GPT-5.5" in prompt
         assert "/computeruse/a11y/tree" in prompt
+        assert "Configured image-analysis delegate" in prompt
+        assert "pithos-image-analyze.py" in prompt
+        assert "Pi RPC image payloads" in prompt
+        assert "image-analysis.md" in prompt
         assert "Daytona Computer Use" in kwargs["system_prompt"]
         assert "Superagent Daytona sandbox" in kwargs["system_prompt"]
         assert "enabled" in kwargs["system_prompt"]
@@ -741,6 +778,7 @@ environment:
         assert "local Toolbox API only" in kwargs["system_prompt"]
         assert "GPT-5.5" in kwargs["system_prompt"]
         assert "/computeruse/a11y/tree" in kwargs["system_prompt"]
+        assert "PITHOS_IMAGE_PROVIDER" in kwargs["system_prompt"]
         assert "Do not kill `/usr/local/lib/daytona-computer-use`" in kwargs["system_prompt"]
         assert "Do not run" in kwargs["system_prompt"]
         assert "connection is shut down" in kwargs["system_prompt"]
@@ -748,6 +786,8 @@ environment:
         assert kwargs["env"]["PITHOS_COMPUTER_USE"] == "daytona"
         assert kwargs["env"][VERIFIER_PROVIDER_ENV] == "anthropic"
         assert kwargs["env"][VERIFIER_MODEL_ENV] == "claude-sonnet-4-5"
+        assert kwargs["env"][IMAGE_PROVIDER_ENV] == "openai"
+        assert kwargs["env"][IMAGE_MODEL_ENV] == "gpt-4o"
         assert "PITHOS_DAYTONA_TOOLBOX_TOKEN" not in kwargs["env"]
         assert "DAYTONA_API_KEY" not in kwargs["env"]
         assert "DAYTONA_JWT_TOKEN" not in kwargs["env"]
@@ -798,12 +838,20 @@ environment:
         model="claude-sonnet-4-5",
         sandbox_mode="local",
         computer_use="daytona",
+        image_provider="openai",
+        image_model="gpt-4o",
     )
     summary = json.loads((results / "runtime" / "runtime-summary.json").read_text())
 
     assert result.status == "completed"
     assert result.verdicts[0].status == "not_reproduced"
     assert summary["environment"]["computer_use"] == "daytona"
+    assert summary["environment"]["image_agent"]["configured"] is True
+    helper = results / "runtime" / "F001" / "pithos-image-analyze.py"
+    assert helper.exists()
+    helper_text = helper.read_text(encoding="utf-8")
+    assert '"images": image_payloads' in helper_text
+    assert '"--mode", "rpc"' in helper_text
 
 
 def test_daytona_computer_use_continues_after_confirmed_live_agent_finding(tmp_path, monkeypatch):

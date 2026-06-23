@@ -25,6 +25,8 @@ from .computer_use import (
     COMPUTER_USE_ENV,
     COMPUTER_USE_NONE,
     DAYTONA_SAFE_API_PATHS,
+    IMAGE_MODEL_ENV,
+    IMAGE_PROVIDER_ENV,
     VERIFIER_MODEL_ENV,
     VERIFIER_PROVIDER_ENV,
     normalize_computer_use_mode,
@@ -944,6 +946,10 @@ class LiveAgentVerifier:
             assert app.repo_copy is not None
             assert app.root is not None
             transcript = finding_dir / "live-agent-transcript.jsonl"
+            _write_image_analysis_helper(
+                finding_dir,
+                _profile_image_agent_config(self.profile),
+            )
             if app.backend == "local":
                 local_env = _local_pi_env(
                     app,
@@ -951,6 +957,7 @@ class LiveAgentVerifier:
                     computer_use=computer_use_mode,
                     provider=provider,
                     model=model,
+                    image_agent_cfg=_profile_image_agent_config(self.profile),
                 )
                 result = asyncio.run(
                     run_agent_process(
@@ -985,7 +992,11 @@ class LiveAgentVerifier:
                 (str(app.repo_copy), "/work/repo", "rw"),
                 (str(finding_dir), "/work/artifacts", "rw"),
             ]
-            container_env = {**agent_sandbox.container_env({}), **app.verification_env()}
+            container_env = {
+                **agent_sandbox.container_env({}),
+                **app.verification_env(),
+                **_image_agent_env(_profile_image_agent_config(self.profile)),
+            }
             container_name = f"pithos-live-{finding.id.lower()}-{int(time.time())}"
             network = self.profile.environment.get("network")
             if not isinstance(network, str):
@@ -1267,6 +1278,7 @@ def _local_pi_env(
     computer_use: str = COMPUTER_USE_NONE,
     provider: str = "",
     model: str = "",
+    image_agent_cfg: dict[str, str] | None = None,
 ) -> dict[str, str]:
     env = app.env()
     env["PI_OFFLINE"] = "1"
@@ -1277,6 +1289,7 @@ def _local_pi_env(
         env[COMPUTER_USE_ENV] = COMPUTER_USE_DAYTONA
         env[VERIFIER_PROVIDER_ENV] = provider
         env[VERIFIER_MODEL_ENV] = model
+        env.update(_image_agent_env(image_agent_cfg))
     if agent_cfg.get("pi_config_dir"):
         assert app.root is not None
         pi_config_dir = Path(str(agent_cfg["pi_config_dir"]))
@@ -1288,6 +1301,150 @@ def _local_pi_env(
                 shutil.copy2(source, target / name)
         env["HOME"] = str(app.root / "home")
     return env
+
+
+def _image_agent_env(image_agent_cfg: dict[str, str] | None) -> dict[str, str]:
+    if not image_agent_cfg:
+        return {}
+    provider = image_agent_cfg.get("provider")
+    model = image_agent_cfg.get("model")
+    if not provider or not model:
+        return {}
+    return {IMAGE_PROVIDER_ENV: provider, IMAGE_MODEL_ENV: model}
+
+
+def _write_image_analysis_helper(finding_dir: Path, image_agent_cfg: dict[str, str]) -> None:
+    if not image_agent_cfg:
+        return
+    helper = finding_dir / "pithos-image-analyze.py"
+    helper.write_text(
+        """#!/usr/bin/env python3
+import base64
+import json
+import mimetypes
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def blocks_to_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\\n".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    return ""
+
+
+def discover_images(root):
+    return sorted(
+        path
+        for path in root.rglob("*")
+        if path.is_file() and path.suffix.lower() in IMAGE_EXTS
+    )
+
+
+def main():
+    provider = os.environ.get("PITHOS_IMAGE_PROVIDER")
+    model = os.environ.get("PITHOS_IMAGE_MODEL")
+    if not provider or not model:
+        raise SystemExit("PITHOS_IMAGE_PROVIDER and PITHOS_IMAGE_MODEL must both be set")
+
+    artifact_root = Path(__file__).resolve().parent
+    output_dir = artifact_root / "daytona-computer-use"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    requested = [Path(arg) for arg in sys.argv[1:]]
+    images = [path for path in requested if path.is_file()]
+    if not images:
+        images = discover_images(output_dir)
+    if not images:
+        raise SystemExit("no screenshot image artifacts found")
+
+    image_payloads = []
+    for path in images:
+        mime = mimetypes.guess_type(path.name)[0] or "image/png"
+        image_payloads.append(
+            {
+                "type": "image",
+                "data": base64.b64encode(path.read_bytes()).decode("ascii"),
+                "mimeType": mime,
+            }
+        )
+
+    prompt = (
+        "Analyze these PITHOS runtime-verification screenshots. Return concise textual "
+        "observations: visible UI state, readable text, selected/focused controls, error "
+        "messages, security-relevant evidence, and which screenshot path each observation "
+        "came from. Screenshot paths: "
+        + ", ".join(str(path) for path in images)
+    )
+    request = {
+        "id": "pithos-image-analysis",
+        "type": "prompt",
+        "message": prompt,
+        "images": image_payloads,
+    }
+    env = os.environ.copy()
+    env.setdefault("PI_OFFLINE", "1")
+    env.setdefault("PI_SKIP_VERSION_CHECK", "1")
+    env.setdefault("PI_TELEMETRY", "0")
+    proc = subprocess.Popen(
+        ["pi", "--mode", "rpc", "--provider", provider, "--model", model, "--no-session"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    proc.stdin.write(json.dumps(request) + "\\n")
+    proc.stdin.flush()
+    proc.stdin.close()
+
+    jsonl_path = output_dir / "image-analysis.jsonl"
+    markdown_path = output_dir / "image-analysis.md"
+    assistant_text = []
+    with jsonl_path.open("w", encoding="utf-8") as transcript:
+        for line in proc.stdout:
+            transcript.write(line)
+            transcript.flush()
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") == "message_end":
+                message = event.get("message") or {}
+                if message.get("role") == "assistant":
+                    text = blocks_to_text(message.get("content"))
+                    if text.strip():
+                        assistant_text.append(text.strip())
+            if event.get("type") == "agent_end":
+                break
+    if proc.poll() is None:
+        proc.terminate()
+    stderr = proc.stderr.read() if proc.stderr else ""
+    markdown = "\\n\\n".join(assistant_text).strip()
+    if not markdown:
+        markdown = "No assistant image-analysis text was produced."
+    if stderr.strip():
+        markdown += "\\n\\n## stderr\\n\\n```\\n" + stderr.strip()[:4000] + "\\n```"
+    markdown_path.write_text(markdown + "\\n", encoding="utf-8")
+    print(f"Wrote image analysis to {markdown_path}")
+
+
+if __name__ == "__main__":
+    main()
+""",
+        encoding="utf-8",
+    )
 
 
 def _strip_daytona_sandbox_credentials(env: dict[str, str]) -> None:
@@ -1302,6 +1459,17 @@ def _profile_computer_use_mode(profile: AppRuntimeProfile) -> str:
         return normalize_computer_use_mode(str(profile.verification.get("computer_use") or "none"))
     except ValueError:
         return COMPUTER_USE_NONE
+
+
+def _profile_image_agent_config(profile: AppRuntimeProfile) -> dict[str, str]:
+    image_agent = profile.verification.get("image_agent")
+    if not isinstance(image_agent, dict):
+        return {}
+    provider = str(image_agent.get("provider") or "")
+    model = str(image_agent.get("model") or "")
+    if not provider or not model:
+        return {}
+    return {"provider": provider, "model": model}
 
 
 def _live_agent_tools(computer_use: str) -> list[str]:
@@ -1325,10 +1493,35 @@ def _localize_live_agent_paths(text: str, *, repo_path: Path, artifacts_path: Pa
     )
 
 
+def _live_agent_image_analysis_prompt(profile: AppRuntimeProfile) -> str:
+    if not _profile_image_agent_config(profile):
+        return ""
+    return f"""\
+
+Configured image-analysis delegate:
+
+- `{IMAGE_PROVIDER_ENV}` and `{IMAGE_MODEL_ENV}` are set for this live agent.
+- PITHOS wrote `/work/artifacts/pithos-image-analyze.py`. It uses Pi RPC image payloads, not text
+  paths, so the configured vision-capable model receives the actual screenshot bytes.
+- After capturing screenshot artifacts, run the helper so the image model can describe the
+  screenshots for your main verification loop.
+- Save the JSONL/text output under `/work/artifacts/daytona-computer-use/`, for example:
+
+```bash
+mkdir -p /work/artifacts/daytona-computer-use
+python3 /work/artifacts/pithos-image-analyze.py
+```
+
+- Read `/work/artifacts/daytona-computer-use/image-analysis.md` before deciding the runtime verdict,
+  and cite its artifact path and observations in `runtime_verdict_json.evidence`.
+"""
+
+
 def _live_agent_daytona_prompt(profile: AppRuntimeProfile) -> str:
     if _profile_computer_use_mode(profile) != COMPUTER_USE_DAYTONA:
         return ""
-    return """\
+    image_prompt = _live_agent_image_analysis_prompt(profile)
+    return f"""\
 ## Mandatory Daytona Desktop Verification Skill
 
 Verify this finding the way a Cursor agent verifies a feature: use the computer, open visible tools,
@@ -1361,6 +1554,7 @@ Required workflow:
    confirm, disprove, or block the finding. A verdict based only on `read`, `grep`, package install,
    build, test, or a reproduction script is invalid for Daytona computer-use verification.
 
+{image_prompt}
 """
 
 
@@ -1520,6 +1714,9 @@ Daytona Computer Use:
 - Take another screenshot after desktop/UI actions. If your configured Pi model supports image inputs
   such as GPT-5.5, inspect the screenshot image directly; otherwise corroborate the screenshot with
   `/computeruse/a11y/tree`, DOM output, terminal output, logs, or other textual UI evidence.
+- If `PITHOS_IMAGE_PROVIDER` and `PITHOS_IMAGE_MODEL` are set, use that configured Pi image-analysis
+  delegate for screenshot PNG artifacts before emitting your verdict, then cite the resulting
+  analysis artifact and observations.
 - Include the Toolbox API endpoints you called and their artifact paths in the final runtime verdict
   evidence.
 - Treat coordinates as screenshot/API-space coordinates when display scaling is reported.
