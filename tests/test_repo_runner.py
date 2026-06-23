@@ -162,6 +162,38 @@ def test_autoresearch_prompts_bound_large_json_payloads():
     assert "truncated" in repair_prompt
 
 
+def test_chain_candidates_reuse_primitive_capabilities():
+    candidates, metadata = repo_runner._chain_candidates_from_primitives(
+        [
+            {
+                "id": "P001",
+                "confidence": "high",
+                "capability_gained": "tenant token",
+                "evidence_files": ["auth.ts"],
+            },
+            {
+                "id": "P002",
+                "confidence": "medium",
+                "preconditions": ["tenant token"],
+                "capability_gained": "admin session",
+                "evidence_files": ["admin.ts"],
+            },
+            {
+                "id": "P003",
+                "confidence": "medium",
+                "preconditions": ["admin session"],
+                "capability_gained": "tenant data export",
+                "evidence_files": ["export.ts"],
+            },
+        ]
+    )
+
+    assert metadata["candidate_edges"] == 2
+    assert candidates[0]["ordered_primitive_ids"] == ["P001", "P002", "P003"]
+    assert candidates[0]["confidence"] == "medium"
+    assert candidates[0]["evidence_files"] == ["auth.ts", "admin.ts", "export.ts"]
+
+
 def test_run_stage_returns_assistant_text_when_tag_missing(tmp_path):
     stream = StringIO()
     sink = EventSink(stream, run_id="run-1")
@@ -194,6 +226,46 @@ def test_run_stage_returns_assistant_text_when_tag_missing(tmp_path):
     events = [json.loads(line) for line in stream.getvalue().splitlines()]
     assert [event["type"] for event in events] == ["stage_started", "stage_finished"]
     assert events[0]["stage"] == "repo:scan"
+
+
+def test_research_stage_skips_repair_on_resource_exhaustion(tmp_path):
+    calls = []
+
+    class FakeBackend:
+        async def run_stage(self, **kwargs):
+            calls.append(kwargs)
+            assert kwargs["max_resume_attempts"] == 0
+            assert kwargs["progress_prefix"] == "[repo:research:daisy]"
+            return (
+                "partial assistant text",
+                "RuntimeError after 1 attempt(s): [Errno 28] No space left on device",
+            )
+
+    value, text, errors = asyncio.run(
+        repo_runner._run_research_json_stage(
+            tag="daisy_chains_json",
+            prompt="compose",
+            provider="openai",
+            model="gpt-5.5",
+            agent_env={},
+            repo_path=tmp_path,
+            pi_config_dir=None,
+            container_name="repo_test_daisy",
+            transcript_path=tmp_path / "daisy.jsonl",
+            progress_prefix="[repo:research:daisy]",
+            allow_web=False,
+            backend=FakeBackend(),
+            event_sink=repo_runner.NULL_EVENT_SINK,
+            repair_context={"primitives": []},
+        )
+    )
+
+    assert value == []
+    assert text == "partial assistant text"
+    assert errors == [
+        "daisy_chains_json: RuntimeError after 1 attempt(s): [Errno 28] No space left on device"
+    ]
+    assert len(calls) == 1
 
 
 def test_stage_system_prompt_includes_hexstrike_instructions():
@@ -255,8 +327,18 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
         {
             "id": f"P{i:03d}",
             "confidence": "high" if i % 2 == 0 else "low",
-            "capability_gained": f"capability {i}",
+            "capability_gained": (
+                "tenant token credential"
+                if i == 10
+                else "admin session"
+                if i == 12
+                else f"capability {i}"
+            ),
+            "preconditions": (
+                ["tenant token credential"] if i == 12 else ["admin session"] if i == 14 else []
+            ),
             "evidence": [f"evidence {i}"],
+            "evidence_files": [f"app-{i}.ts"],
         }
         for i in range(24)
     ]
@@ -274,10 +356,16 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
         assert kwargs["pi_config_dir"] is None
         prefix = kwargs["progress_prefix"]
         if prefix == "[repo:research:daisy]":
+            assert kwargs["tools"] == []
+            assert kwargs["max_resume_attempts"] == 0
+            assert "Do not inspect the repository." in kwargs["prompt"]
             assert "Do not enumerate all primitive combinations." in kwargs["prompt"]
+            assert "Do not create chains that are not present" in kwargs["prompt"]
             assert f"Return at most {repo_runner.MAX_DAISY_CHAINS} chains." in kwargs["prompt"]
             assert "P010" in kwargs["prompt"]
             assert "P001" not in kwargs["prompt"]
+            assert "<chain_candidates_json>" in kwargs["prompt"]
+            assert "CC001" in kwargs["prompt"]
         research_response = _research_stage_response(
             prefix,
             primitives=primitives,
@@ -344,6 +432,7 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     assert (result.out_dir / "RESEARCH-ATTEMPTS.json").exists()
     assert (result.out_dir / "EXPLOIT-PRIMITIVES.json").exists()
     assert (result.out_dir / "DAISY-PRIMITIVES.json").exists()
+    assert (result.out_dir / "CHAIN-CANDIDATES.json").exists()
     assert (result.out_dir / "DAISY-CHAINS.json").exists()
     assert (result.out_dir / "EXPLOIT-CHAINS.json").exists()
     assert (result.out_dir / "RESEARCH-FINDINGS.json").exists()
@@ -351,6 +440,9 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     daisy_primitives = json.loads((result.out_dir / "DAISY-PRIMITIVES.json").read_text())
     assert len(daisy_primitives) == repo_runner.MAX_DAISY_CHAIN_PRIMITIVES
     assert daisy_primitives[0]["id"] == "P010"
+    chain_candidates = json.loads((result.out_dir / "CHAIN-CANDIDATES.json").read_text())
+    assert chain_candidates[0]["ordered_primitive_ids"] == ["P010", "P012", "P014"]
+    assert chain_candidates[0]["confidence"] == "high"
     written_daisy_chains = json.loads((result.out_dir / "DAISY-CHAINS.json").read_text())
     assert len(written_daisy_chains) == repo_runner.MAX_DAISY_CHAINS
     assert len(written_daisy_chains[0]["ordered_steps"]) == repo_runner.MAX_DAISY_CHAIN_STEPS
@@ -371,12 +463,14 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     assert summary["advisories"]["enabled"] is True
     assert summary["artifacts"]["dependency_advisories_json"] == "DEPENDENCY-ADVISORIES.json"
     assert summary["artifacts"]["daisy_primitives_json"] == "DAISY-PRIMITIVES.json"
+    assert summary["artifacts"]["chain_candidates_json"] == "CHAIN-CANDIDATES.json"
     assert summary["artifacts"]["daisy_chains_json"] == "DAISY-CHAINS.json"
     assert summary["autoresearch"]["enabled"] is True
     assert (
         summary["autoresearch"]["counts"]["daisy_selected_primitives"]
         == repo_runner.MAX_DAISY_CHAIN_PRIMITIVES
     )
+    assert summary["autoresearch"]["counts"]["chain_candidates"] >= 1
     assert summary["autoresearch"]["counts"]["research_findings"] == 1
     assert summary["errors"] == []
     events = [json.loads(line) for line in stream.getvalue().splitlines()]

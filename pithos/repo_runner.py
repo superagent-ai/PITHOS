@@ -40,15 +40,48 @@ RESEARCH_PROMPT_JSON_CHAR_LIMIT = 12000
 RESEARCH_PROMPT_LIST_LIMIT = 12
 RESEARCH_PROMPT_STRING_LIMIT = 1200
 MAX_DAISY_CHAIN_PRIMITIVES = 16
+MAX_DAISY_CHAIN_CANDIDATES = 8
 MAX_DAISY_CHAINS = 5
 MAX_DAISY_CHAIN_STEPS = 4
 
 _CONFIDENCE_SCORE = {"high": 3, "medium": 2, "low": 1}
+_RESOURCE_EXHAUSTION_MARKERS = (
+    "No space left on device",
+    "[Errno 28]",
+)
+_CHAIN_TOKEN_STOPWORDS = {
+    "about",
+    "action",
+    "attacker",
+    "capability",
+    "capabilities",
+    "concrete",
+    "control",
+    "data",
+    "evidence",
+    "field",
+    "file",
+    "from",
+    "function",
+    "gained",
+    "issue",
+    "request",
+    "route",
+    "source",
+    "supported",
+    "that",
+    "this",
+    "through",
+    "user",
+    "users",
+    "with",
+}
 
 _RESEARCH_JSON_TAGS = {
     "research_hypotheses_json",
     "research_attempts_json",
     "exploit_primitives_json",
+    "chain_candidates_json",
     "daisy_chains_json",
     "exploit_chains_json",
     "research_findings_json",
@@ -333,6 +366,7 @@ def _research_context_summary(research: dict[str, Any]) -> str:
         "hypotheses": research.get("hypotheses", []),
         "attempts": research.get("attempts", []),
         "exploit_primitives": research.get("exploit_primitives", []),
+        "chain_candidates": research.get("chain_candidates", []),
         "daisy_chains": research.get("daisy_chains", []),
         "exploit_chains": research.get("exploit_chains", []),
         "errors": research.get("errors", []),
@@ -439,6 +473,162 @@ def _bounded_daisy_chains(chains: list[dict[str, Any]]) -> list[dict[str, Any]]:
             item["truncated_steps"] = len(steps) - MAX_DAISY_CHAIN_STEPS
         bounded.append(item)
     return bounded
+
+
+def _chain_candidates_from_primitives(
+    primitives: list[dict[str, Any]],
+    *,
+    limit: int = MAX_DAISY_CHAIN_CANDIDATES,
+    max_steps: int = MAX_DAISY_CHAIN_STEPS,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    edges = _primitive_link_edges(primitives)
+    candidates: list[dict[str, Any]] = []
+    seen_paths: set[tuple[str, ...]] = set()
+    for edge in edges:
+        path = [edge["source"], edge["target"]]
+        reasons = [edge["reason"]]
+        while len(path) < max_steps:
+            next_edge = next(
+                (
+                    item
+                    for item in edges
+                    if item["source"] == path[-1] and item["target"] not in path
+                ),
+                None,
+            )
+            if next_edge is None:
+                break
+            path.append(next_edge["target"])
+            reasons.append(next_edge["reason"])
+        path_key = tuple(path)
+        if path_key in seen_paths:
+            continue
+        seen_paths.add(path_key)
+        path_primitives = [
+            primitive
+            for primitive_id in path
+            for primitive in primitives
+            if str(primitive.get("id")) == primitive_id
+        ]
+        candidates.append(
+            {
+                "id": f"CC{len(candidates) + 1:03d}",
+                "ordered_primitive_ids": path,
+                "match_reasons": reasons,
+                "confidence": _chain_confidence(path_primitives),
+                "evidence_files": _unique_flattened_strings(
+                    [
+                        primitive.get("evidence_files") or primitive.get("files")
+                        for primitive in path_primitives
+                    ]
+                ),
+                "capability_path": [
+                    primitive.get("capability_gained")
+                    for primitive in path_primitives
+                    if primitive.get("capability_gained")
+                ],
+            }
+        )
+        if len(candidates) >= limit:
+            break
+    return candidates, {
+        "input_primitives": len(primitives),
+        "candidate_edges": len(edges),
+        "chain_candidates": len(candidates),
+        "selection_limit": limit,
+        "max_steps": max_steps,
+    }
+
+
+def _primitive_link_edges(primitives: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    edges: list[dict[str, Any]] = []
+    for source in primitives:
+        source_id = str(source.get("id") or "")
+        if not source_id:
+            continue
+        source_terms = _chain_tokens(
+            [
+                source.get("capability_gained"),
+                source.get("impact_if_combined"),
+                source.get("unlocks"),
+            ]
+        )
+        if not source_terms:
+            continue
+        for target in primitives:
+            target_id = str(target.get("id") or "")
+            if not target_id or target_id == source_id:
+                continue
+            target_terms = _chain_tokens(
+                [
+                    target.get("preconditions"),
+                    target.get("required_capabilities"),
+                    target.get("reachable_surface"),
+                ]
+            )
+            overlap = sorted(source_terms & target_terms)
+            if len(overlap) < 2:
+                continue
+            confidence_bonus = _CONFIDENCE_SCORE.get(str(target.get("confidence") or "").lower(), 0)
+            score = len(overlap) * 10 + confidence_bonus
+            edges.append(
+                {
+                    "source": source_id,
+                    "target": target_id,
+                    "score": score,
+                    "reason": "shared capability terms: " + ", ".join(overlap[:8]),
+                }
+            )
+    return sorted(edges, key=lambda item: item["score"], reverse=True)
+
+
+def _chain_tokens(values: Any) -> set[str]:
+    text = " ".join(_flattened_strings(values)).lower()
+    tokens = set(re.findall(r"[a-z0-9_/-]{3,}", text))
+    return {token for token in tokens if token not in _CHAIN_TOKEN_STOPWORDS}
+
+
+def _flattened_strings(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [item for subvalue in value.values() for item in _flattened_strings(subvalue)]
+    if isinstance(value, list | tuple | set):
+        return [item for subvalue in value for item in _flattened_strings(subvalue)]
+    return [str(value)]
+
+
+def _unique_flattened_strings(values: Any) -> list[str]:
+    seen: set[str] = set()
+    items: list[str] = []
+    for item in _flattened_strings(values):
+        if item in seen:
+            continue
+        seen.add(item)
+        items.append(item)
+    return items
+
+
+def _chain_confidence(primitives: list[dict[str, Any]]) -> str:
+    scores = [
+        _CONFIDENCE_SCORE.get(str(primitive.get("confidence") or "").lower(), 0)
+        for primitive in primitives
+    ]
+    if not scores:
+        return "low"
+    if min(scores) >= _CONFIDENCE_SCORE["high"]:
+        return "high"
+    if min(scores) >= _CONFIDENCE_SCORE["medium"]:
+        return "medium"
+    return "low"
+
+
+def _is_resource_exhaustion_error(error: str | None) -> bool:
+    if not error:
+        return False
+    return any(marker in error for marker in _RESOURCE_EXHAUSTION_MARKERS)
 
 
 def _merge_triage_with_findings(
@@ -957,12 +1147,13 @@ def _daisy_chains_prompt(
     threat_model: str,
     findings: list[dict[str, Any]],
     primitives: list[dict[str, Any]],
+    chain_candidates: list[dict[str, Any]],
 ) -> str:
     return f"""\
 ## Objective
 
-Compose daisy-chain attack paths from exploit primitives for the repository mounted read-only at
-`{REPO_MOUNT}`.
+Rank and explain daisy-chain attack paths from precomputed chain candidates for the repository
+mounted read-only at `{REPO_MOUNT}`.
 
 ## Threat Model
 
@@ -982,20 +1173,29 @@ Compose daisy-chain attack paths from exploit primitives for the repository moun
 {_json_for_prompt(primitives)}
 </exploit_primitives_json>
 
+## Precomputed Chain Candidates
+
+<chain_candidates_json>
+{_json_for_prompt(chain_candidates)}
+</chain_candidates_json>
+
 ## Instructions
 
-Do not ask questions. Do not execute project code. Use static inspection only.
+Do not ask questions. Do not inspect the repository. Do not execute project code. Use only the
+provided findings, exploit primitives, and precomputed chain candidates.
 
-Build only the strongest supported ordered chains where each step either uses an existing attacker
-capability or creates a new capability that enables a later step.
+Your job is to reuse prior evidence, not recreate the investigation. Convert only the strongest
+supported chain candidates into final daisy chains. Do not invent new primitives, new source
+evidence, or new chain paths outside `chain_candidates_json`.
 
 Hard limits:
 
 - Do not enumerate all primitive combinations.
+- Do not create chains that are not present in `chain_candidates_json`.
 - Return at most {MAX_DAISY_CHAINS} chains.
 - Each chain may have at most {MAX_DAISY_CHAIN_STEPS} ordered steps.
 - Prefer high- and medium-confidence primitives with concrete evidence.
-- If no well-supported chain exists, return [].
+- If no well-supported candidate exists, return [].
 - Prefer missing weak/speculative chains over producing a large graph.
 
 Include blocked and falsified links only when they explain why an otherwise strong chain should be
@@ -1439,6 +1639,7 @@ async def _run_stage(
     transcript_path: Path,
     progress_prefix: str,
     primary_tag: str,
+    max_resume_attempts: int = 3,
     allow_web: bool = False,
     tools: list[str] | None = None,
     backend: ExecutionBackend | None = None,
@@ -1468,6 +1669,7 @@ async def _run_stage(
             transcript_path=transcript_path,
             progress_prefix=progress_prefix,
             primary_tag=primary_tag,
+            max_resume_attempts=max_resume_attempts,
             system_prompt=_stage_system_prompt(allow_web=allow_web),
             allow_web=allow_web,
             tools=tools,
@@ -1514,6 +1716,8 @@ async def _run_research_json_stage(
     backend: ExecutionBackend,
     event_sink: EventSinkLike,
     repair_context: dict[str, Any],
+    max_resume_attempts: int = 0,
+    tools: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str, list[str]]:
     text, err = await _run_stage(
         prompt=prompt,
@@ -1526,7 +1730,9 @@ async def _run_research_json_stage(
         transcript_path=transcript_path,
         progress_prefix=progress_prefix,
         primary_tag=tag,
+        max_resume_attempts=max_resume_attempts,
         allow_web=allow_web,
+        tools=tools,
         backend=backend,
         event_sink=event_sink,
     )
@@ -1534,6 +1740,8 @@ async def _run_research_json_stage(
     if value is not _MISSING and isinstance(value, list):
         errors = [f"{tag}: {err}"] if err else []
         return value, text, errors
+    if _is_resource_exhaustion_error(err):
+        return [], text, [f"{tag}: {err}"]
 
     repair_text, repair_err = await _run_stage(
         prompt=_repair_prompt(tag, text, repair_context),
@@ -1548,6 +1756,7 @@ async def _run_research_json_stage(
         ),
         progress_prefix=progress_prefix.removesuffix("]") + ":repair]",
         primary_tag=tag,
+        max_resume_attempts=0,
         allow_web=False,
         tools=[],
         backend=backend,
@@ -1586,6 +1795,7 @@ async def _run_autoresearch(
         "hypotheses": [],
         "attempts": [],
         "exploit_primitives": [],
+        "chain_candidates": [],
         "daisy_chains": [],
         "exploit_chains": [],
         "research_findings": [],
@@ -1682,9 +1892,27 @@ async def _run_autoresearch(
         artifact_type="daisy_primitives_json",
     )
 
+    chain_candidates, chain_candidate_selection = _chain_candidates_from_primitives(
+        daisy_primitives
+    )
+    research["chain_candidates"] = chain_candidates
+    research["chain_candidate_selection"] = chain_candidate_selection
+    _write(
+        out_dir / "CHAIN-CANDIDATES.json",
+        json.dumps(chain_candidates, indent=2),
+        event_sink=event_sink,
+        stage="repo:research:daisy",
+        artifact_type="chain_candidates_json",
+    )
+
     daisy_chains, _text, stage_errors = await _run_research_json_stage(
         tag="daisy_chains_json",
-        prompt=_daisy_chains_prompt(threat_model, findings, daisy_primitives),
+        prompt=_daisy_chains_prompt(
+            threat_model,
+            findings,
+            daisy_primitives,
+            chain_candidates,
+        ),
         provider=provider,
         model=model,
         agent_env=agent_env,
@@ -1696,7 +1924,12 @@ async def _run_autoresearch(
         allow_web=allow_web,
         backend=backend,
         event_sink=event_sink,
-        repair_context={"primitives": daisy_primitives, "findings": findings},
+        repair_context={
+            "primitives": daisy_primitives,
+            "chain_candidates": chain_candidates,
+            "findings": findings,
+        },
+        tools=[],
     )
     daisy_chains = _bounded_daisy_chains(daisy_chains)
     research["daisy_chains"] = daisy_chains
@@ -2034,6 +2267,7 @@ async def run_repo_static(
                 "daisy_selected_primitives": research.get("daisy_selection", {}).get(
                     "selected_primitives", 0
                 ),
+                "chain_candidates": len(research.get("chain_candidates", [])),
                 "daisy_chains": len(research["daisy_chains"]),
                 "exploit_chains": len(research["exploit_chains"]),
                 "research_findings": len(research["research_findings"]),
@@ -2056,6 +2290,7 @@ async def run_repo_static(
             "research_attempts_json": "RESEARCH-ATTEMPTS.json",
             "exploit_primitives_json": "EXPLOIT-PRIMITIVES.json",
             "daisy_primitives_json": "DAISY-PRIMITIVES.json",
+            "chain_candidates_json": "CHAIN-CANDIDATES.json",
             "daisy_chains_json": "DAISY-CHAINS.json",
             "exploit_chains_json": "EXPLOIT-CHAINS.json",
             "research_findings_json": "RESEARCH-FINDINGS.json",
@@ -2143,6 +2378,7 @@ def _run_markdown(summary: dict[str, Any]) -> str:
 - `RESEARCH-ATTEMPTS.json`
 - `EXPLOIT-PRIMITIVES.json`
 - `DAISY-PRIMITIVES.json`
+- `CHAIN-CANDIDATES.json`
 - `DAISY-CHAINS.json`
 - `EXPLOIT-CHAINS.json`
 - `RESEARCH-FINDINGS.json`
