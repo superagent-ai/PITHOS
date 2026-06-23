@@ -87,6 +87,16 @@ _RESEARCH_JSON_TAGS = {
     "research_findings_json",
 }
 
+_RESEARCH_SEEDS_REQUIRED_LISTS = (
+    "architecture_edges",
+    "trust_boundaries",
+    "security_invariants",
+    "prior_art",
+    "seed_hypotheses",
+    "research_targets",
+    "negative_space",
+)
+
 
 @dataclass(frozen=True)
 class RepoRunResult:
@@ -247,6 +257,8 @@ def _json_candidates(text: str) -> list[tuple[Any, str]]:
 def _expected_json_shape(tag: str) -> type | None:
     if tag == "env_audit_json":
         return dict
+    if tag == "research_seeds_json":
+        return dict
     if tag == "findings_json":
         return list
     if tag in _RESEARCH_JSON_TAGS:
@@ -265,6 +277,8 @@ def _matches_expected_json(value: Any, expected: type | None, tag: str) -> bool:
         return all(isinstance(item, dict) and _has_github_advisory(item) for item in value)
     if tag in _RESEARCH_JSON_TAGS:
         return all(isinstance(item, dict) for item in value)
+    if tag == "research_seeds_json":
+        return all(isinstance(value.get(key), list) for key in _RESEARCH_SEEDS_REQUIRED_LISTS)
     if tag == "triage_json":
         return isinstance(value.get("findings"), list)
     if tag == "env_audit_json":
@@ -363,6 +377,7 @@ def _next_finding_number(used_ids: set[str]) -> int:
 
 def _research_context_summary(research: dict[str, Any]) -> str:
     summary = {
+        "research_seeds": research.get("research_seeds", {}),
         "hypotheses": research.get("hypotheses", []),
         "attempts": research.get("attempts", []),
         "exploit_primitives": research.get("exploit_primitives", []),
@@ -375,6 +390,28 @@ def _research_context_summary(research: dict[str, Any]) -> str:
     if len(text) <= RESEARCH_CONTEXT_CHAR_LIMIT:
         return text
     return text[:RESEARCH_CONTEXT_CHAR_LIMIT] + "\n... truncated ..."
+
+
+def _empty_research_seeds(errors: list[str] | None = None) -> dict[str, Any]:
+    seeds: dict[str, Any] = {key: [] for key in _RESEARCH_SEEDS_REQUIRED_LISTS}
+    if errors:
+        seeds["errors"] = errors
+    return seeds
+
+
+def _normalize_research_seeds(value: Any, errors: list[str] | None = None) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return _empty_research_seeds(errors)
+    normalized = {
+        key: value.get(key) if isinstance(value.get(key), list) else []
+        for key in _RESEARCH_SEEDS_REQUIRED_LISTS
+    }
+    seed_errors = value.get("errors") if isinstance(value.get("errors"), list) else []
+    if errors:
+        seed_errors = [*seed_errors, *errors]
+    if seed_errors:
+        normalized["errors"] = seed_errors
+    return normalized
 
 
 def _json_for_prompt(value: Any, *, max_chars: int = RESEARCH_PROMPT_JSON_CHAR_LIMIT) -> str:
@@ -892,7 +929,115 @@ The <env_audit_json> tag is mandatory. If no variables are required to boot, ret
 """
 
 
-def _scan_prompt(threat_model: str, max_findings: int, dependency_advisory_summary: str) -> str:
+def _research_brief_prompt(
+    repo_meta: dict[str, Any],
+    stack: dict[str, Any],
+    threat_model: str,
+    dependency_advisory_summary: str,
+) -> str:
+    return f"""\
+## Objective
+
+Create the first-pass research brief for the repository mounted read-only at `{REPO_MOUNT}`.
+This stage maps how the application is hooked together and seeds the rest of the autoresearch loop
+with prior-art attacks, CVEs/writeups, framework-specific bypass patterns, and novel app-specific
+research angles.
+
+## Repository Metadata
+
+```json
+{json.dumps(repo_meta, indent=2)}
+```
+
+## Detected Stack Hints
+
+```json
+{json.dumps(stack, indent=2)}
+```
+
+## Threat Model
+
+<threat_model>
+{_text_for_prompt(threat_model)}
+</threat_model>
+
+## Dependency Advisory Context
+
+<dependency_advisory_summary>
+{dependency_advisory_summary}
+</dependency_advisory_summary>
+
+## Instructions
+
+Do not ask questions. Do not execute project code. Use static inspection only.
+
+Write a Markdown brief that explains exactly how the application is hooked together:
+
+- Entry points: routes, middleware, server actions, API handlers, workers, scheduled jobs, webhooks.
+- Auth/session/authorization flow and where identity, roles, orgs, tenants, or service tokens are
+  derived.
+- Data/control flow through database clients, storage, queues, billing, email, OAuth, SSO, third-party
+  callbacks, and admin surfaces.
+- Trust boundaries and security invariants that later stages must test.
+- Prior art: relevant CVEs, dependency advisories, public writeups, framework attack classes, common
+  bypasses, and why each is or is not relevant to this repo.
+- New approaches: out-of-the-box hypotheses that combine app-specific flows, assumptions, and
+  integrations rather than generic scanner classes.
+- Negative space: expected controls that appear missing or unclear.
+
+Also emit a structured seed object for downstream stages. Keep every seed concrete and bounded.
+
+## Seed JSON Shape
+
+Return a JSON object with exactly these list fields:
+
+- architecture_edges: objects with source, target, trust_boundary, security_invariant, evidence_files
+- trust_boundaries: objects with boundary, attacker_side, trusted_side, files, assumptions
+- security_invariants: objects with invariant, enforcement_points, failure_mode, evidence_files
+- prior_art: objects with topic, source_or_cve, relevance, research_angle, affected_components
+- seed_hypotheses: objects with objective, attacker_start, candidate_files, prior_art_refs,
+  falsification_checks, priority
+- research_targets: objects with path_or_symbol, reason, linked_seed_ids
+- negative_space: objects with expected_control, why_expected, files_or_areas, follow_up
+
+## Output Contract
+
+Return only:
+
+<research_brief_markdown>
+...markdown...
+</research_brief_markdown>
+<research_seeds_json>
+{{ ... JSON object with the seed fields above ... }}
+</research_seeds_json>
+"""
+
+
+def _research_context_prompt_section(research_brief: str, research_seeds: dict[str, Any]) -> str:
+    if not research_brief and not research_seeds:
+        return ""
+    return f"""\
+## First-Pass Research Brief
+
+<research_brief_markdown>
+{_text_for_prompt(research_brief)}
+</research_brief_markdown>
+
+<research_seeds_json>
+{_json_for_prompt(research_seeds)}
+</research_seeds_json>
+
+"""
+
+
+def _scan_prompt(
+    threat_model: str,
+    max_findings: int,
+    dependency_advisory_summary: str,
+    research_brief: str = "",
+    research_seeds: dict[str, Any] | None = None,
+) -> str:
+    research_section = _research_context_prompt_section(research_brief, research_seeds or {})
     return f"""\
 ## Objective
 
@@ -912,6 +1057,7 @@ Find up to `{max_findings}` high-signal candidate security findings.
 {dependency_advisory_summary}
 </dependency_advisory_summary>
 
+{research_section}\
 ## Instructions
 
 Do not ask questions. Do not execute project code. Use static inspection only.
@@ -920,6 +1066,10 @@ Focus on exploitable, repo-specific issues: authorization bypasses, authenticati
 injection, SSRF, webhook/signature validation flaws, secret leakage, insecure token handling,
 unsafe file/path handling, tenant isolation bugs, payment/billing trust mistakes, and dangerous
 server-side actions reachable by untrusted users.
+
+Use the first-pass research brief to prioritize mapped trust boundaries, prior-art attack patterns,
+and novel seed hypotheses before generic bug classes. Do not report prior art by itself unless source
+inspection proves repo-specific reachability or impact.
 
 For dependency advisories, do not merely repeat CVE data. Include an advisory as a finding only
 when source inspection shows repo-specific reachability/usage evidence, or when the dependency is
@@ -961,8 +1111,13 @@ The <findings_json> tag is mandatory. If there are no candidate findings, return
 
 
 def _research_hypotheses_prompt(
-    threat_model: str, findings: list[dict[str, Any]], dependency_advisory_summary: str
+    threat_model: str,
+    findings: list[dict[str, Any]],
+    dependency_advisory_summary: str,
+    research_brief: str = "",
+    research_seeds: dict[str, Any] | None = None,
 ) -> str:
+    research_section = _research_context_prompt_section(research_brief, research_seeds or {})
     return f"""\
 ## Objective
 
@@ -986,6 +1141,7 @@ Generate focused exploit-research hypotheses for the repository mounted read-onl
 {dependency_advisory_summary}
 </dependency_advisory_summary>
 
+{research_section}\
 ## Instructions
 
 Do not ask questions. Do not execute project code. Use static inspection only.
@@ -994,6 +1150,8 @@ Create hypotheses that would drive deeper research beyond single-file bug spotti
 entry points, required attacker capabilities, trust-boundary assumptions to test, candidate files to
 inspect, and what would falsify the hypothesis. Prefer chains that could combine weaker primitives
 into meaningful impact.
+Use `research_seeds_json.seed_hypotheses`, prior-art entries, and architecture edges as the starting
+queue. Add new hypotheses only when they follow from repo-specific evidence.
 
 ## Hypothesis Fields
 
@@ -1024,7 +1182,10 @@ def _research_attempts_prompt(
     findings: list[dict[str, Any]],
     hypotheses: list[dict[str, Any]],
     dependency_advisory_summary: str,
+    research_brief: str = "",
+    research_seeds: dict[str, Any] | None = None,
 ) -> str:
+    research_section = _research_context_prompt_section(research_brief, research_seeds or {})
     return f"""\
 ## Objective
 
@@ -1054,6 +1215,7 @@ Investigate the exploit-research hypotheses for the repository mounted read-only
 {dependency_advisory_summary}
 </dependency_advisory_summary>
 
+{research_section}\
 ## Instructions
 
 Do not ask questions. Do not execute project code. Use static inspection only.
@@ -1062,6 +1224,8 @@ For each high- or medium-priority hypothesis, inspect the relevant source paths 
 concrete exploit primitives or explain why the hypothesis is blocked or falsified. Record file and
 function evidence. Look for links between primitives: one primitive may create a capability that
 enables a later step.
+Reuse the research brief and seed evidence. Do not redo broad architecture mapping; inspect only the
+candidate files and trust-boundary checks needed to support or falsify the hypothesis.
 
 ## Attempt Fields
 
@@ -1429,6 +1593,50 @@ Return only:
 
 {extra_schema}
 """
+    if tag == "research_seeds_json":
+        return f"""\
+## Objective
+
+The previous research brief did not emit the required machine-readable seed artifact.
+Reformat the previous answer into the exact artifacts below.
+
+## Rules
+
+- Use only the previous answer and context.
+- Do not invent prior art, architecture edges, or seed hypotheses that were not stated.
+- If a field has no stated items, return an empty list for that field.
+
+## Context
+
+<context_json>
+{context_text}
+</context_json>
+
+## Previous Answer
+
+<previous_answer>
+{previous_text}
+</previous_answer>
+
+## Output Contract
+
+Return only:
+
+<research_brief_markdown>
+...human-readable markdown summary...
+</research_brief_markdown>
+<research_seeds_json>
+{{
+  "architecture_edges": [],
+  "trust_boundaries": [],
+  "security_invariants": [],
+  "prior_art": [],
+  "seed_hypotheses": [],
+  "research_targets": [],
+  "negative_space": []
+}}
+</research_seeds_json>
+"""
     if tag == "env_audit_json":
         return f"""\
 ## Objective
@@ -1775,9 +1983,99 @@ async def _run_research_json_stage(
     return [], repair_text, errors
 
 
+async def _run_research_brief_stage(
+    *,
+    repo_meta: dict[str, Any],
+    stack: dict[str, Any],
+    threat_model: str,
+    dependency_advisory_summary: str,
+    provider: str,
+    model: str,
+    agent_env: dict[str, str],
+    repo_path: Path,
+    pi_config_dir: Path | None,
+    safe_repo_name: str,
+    out_dir: Path,
+    allow_web: bool,
+    backend: ExecutionBackend,
+    event_sink: EventSinkLike,
+) -> tuple[str, dict[str, Any], list[str]]:
+    text, err = await _run_stage(
+        prompt=_research_brief_prompt(
+            repo_meta,
+            stack,
+            threat_model,
+            dependency_advisory_summary,
+        ),
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        container_name=f"repo_{safe_repo_name}_research_brief",
+        transcript_path=out_dir / "research_brief_transcript.jsonl",
+        progress_prefix="[repo:research:brief]",
+        primary_tag="research_seeds_json",
+        allow_web=allow_web,
+        backend=backend,
+        event_sink=event_sink,
+    )
+    brief = parse_xml_tag(text, "research_brief_markdown") or text
+    seeds_value, _source = _extract_json_artifact(text, "research_seeds_json")
+    if seeds_value is not _MISSING and isinstance(seeds_value, dict):
+        seeds = _normalize_research_seeds(seeds_value)
+        errors = [f"research_seeds_json: {err}"] if err else []
+        return brief, seeds, errors
+    if _is_resource_exhaustion_error(err):
+        errors = [f"research_seeds_json: {err}"]
+        return brief, _empty_research_seeds(errors), errors
+
+    repair_text, repair_err = await _run_stage(
+        prompt=_repair_prompt(
+            "research_seeds_json",
+            text,
+            {
+                "repo": repo_meta,
+                "stack": stack,
+                "threat_model": threat_model[:4000],
+                "transport_error": err,
+            },
+        ),
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        container_name=f"repo_{safe_repo_name}_research_brief_repair",
+        transcript_path=out_dir / "research_brief_repair_transcript.jsonl",
+        progress_prefix="[repo:research:brief:repair]",
+        primary_tag="research_seeds_json",
+        max_resume_attempts=0,
+        allow_web=False,
+        tools=[],
+        backend=backend,
+        event_sink=event_sink,
+    )
+    repaired_brief = parse_xml_tag(repair_text, "research_brief_markdown") or brief
+    repaired_value, _repaired_source = _extract_json_artifact(repair_text, "research_seeds_json")
+    if repaired_value is not _MISSING and isinstance(repaired_value, dict):
+        errors = [f"research_seeds_json: {item}" for item in (err, repair_err) if item]
+        return repaired_brief, _normalize_research_seeds(repaired_value), errors
+
+    errors = ["research_seeds_json: missing or invalid artifact"]
+    if err:
+        errors.insert(0, f"research_seeds_json: {err}")
+    if repair_err:
+        errors.insert(-1, f"research_seeds_json_repair: {repair_err}")
+    return repaired_brief, _empty_research_seeds(errors), errors
+
+
 async def _run_autoresearch(
     *,
     threat_model: str,
+    research_brief: str,
+    research_seeds: dict[str, Any],
+    research_brief_errors: list[str] | None = None,
     findings: list[dict[str, Any]],
     dependency_advisory_summary: str,
     provider: str,
@@ -1792,6 +2090,8 @@ async def _run_autoresearch(
     event_sink: EventSinkLike,
 ) -> dict[str, Any]:
     research: dict[str, Any] = {
+        "research_brief": research_brief,
+        "research_seeds": research_seeds,
         "hypotheses": [],
         "attempts": [],
         "exploit_primitives": [],
@@ -1799,12 +2099,18 @@ async def _run_autoresearch(
         "daisy_chains": [],
         "exploit_chains": [],
         "research_findings": [],
-        "errors": [],
+        "errors": list(research_brief_errors or []),
     }
 
     hypotheses, _text, stage_errors = await _run_research_json_stage(
         tag="research_hypotheses_json",
-        prompt=_research_hypotheses_prompt(threat_model, findings, dependency_advisory_summary),
+        prompt=_research_hypotheses_prompt(
+            threat_model,
+            findings,
+            dependency_advisory_summary,
+            research_brief,
+            research_seeds,
+        ),
         provider=provider,
         model=model,
         agent_env=agent_env,
@@ -1831,7 +2137,12 @@ async def _run_autoresearch(
     attempts, _text, stage_errors = await _run_research_json_stage(
         tag="research_attempts_json",
         prompt=_research_attempts_prompt(
-            threat_model, findings, hypotheses, dependency_advisory_summary
+            threat_model,
+            findings,
+            hypotheses,
+            dependency_advisory_summary,
+            research_brief,
+            research_seeds,
         ),
         provider=provider,
         model=model,
@@ -2075,8 +2386,45 @@ async def run_repo_static(
         artifact_type="threat_model",
     )
 
+    research_brief, research_seeds, research_brief_errors = await _run_research_brief_stage(
+        repo_meta=repo_meta,
+        stack=stack,
+        threat_model=threat_model,
+        dependency_advisory_summary=advisory_summary,
+        provider=provider,
+        model=model,
+        agent_env=agent_env,
+        repo_path=repo_path,
+        pi_config_dir=pi_config_dir,
+        safe_repo_name=_safe_repo_name(repo_path),
+        out_dir=out_dir,
+        allow_web=allow_web,
+        backend=backend,
+        event_sink=event_sink,
+    )
+    _write(
+        out_dir / "RESEARCH-BRIEF.md",
+        research_brief,
+        event_sink=event_sink,
+        stage="repo:research:brief",
+        artifact_type="research_brief_markdown",
+    )
+    _write(
+        out_dir / "RESEARCH-SEEDS.json",
+        json.dumps(research_seeds, indent=2),
+        event_sink=event_sink,
+        stage="repo:research:brief",
+        artifact_type="research_seeds_json",
+    )
+
     scan_text, err = await _run_stage(
-        prompt=_scan_prompt(threat_model, max_findings, advisory_summary),
+        prompt=_scan_prompt(
+            threat_model,
+            max_findings,
+            advisory_summary,
+            research_brief,
+            research_seeds,
+        ),
         provider=provider,
         model=model,
         agent_env=agent_env,
@@ -2098,7 +2446,12 @@ async def run_repo_static(
             prompt=_repair_prompt(
                 "findings_json",
                 scan_text,
-                {"max_findings": max_findings, "threat_model": threat_model[:4000]},
+                {
+                    "max_findings": max_findings,
+                    "threat_model": threat_model[:4000],
+                    "research_brief": research_brief[:4000],
+                    "research_seeds": research_seeds,
+                },
             ),
             provider=provider,
             model=model,
@@ -2129,6 +2482,9 @@ async def run_repo_static(
     findings_markdown = parse_xml_tag(scan_text, "findings_markdown") or scan_text
     research = await _run_autoresearch(
         threat_model=threat_model,
+        research_brief=research_brief,
+        research_seeds=research_seeds,
+        research_brief_errors=research_brief_errors,
         findings=findings,
         dependency_advisory_summary=advisory_summary,
         provider=provider,
@@ -2261,6 +2617,9 @@ async def run_repo_static(
         "autoresearch": {
             "enabled": True,
             "counts": {
+                "architecture_edges": len(research_seeds.get("architecture_edges", [])),
+                "prior_art": len(research_seeds.get("prior_art", [])),
+                "seed_hypotheses": len(research_seeds.get("seed_hypotheses", [])),
                 "hypotheses": len(research["hypotheses"]),
                 "attempts": len(research["attempts"]),
                 "exploit_primitives": len(research["exploit_primitives"]),
@@ -2286,6 +2645,8 @@ async def run_repo_static(
             "threat_model": "THREAT_MODEL.md",
             "dependency_advisories_json": "DEPENDENCY-ADVISORIES.json",
             "dependency_advisories_markdown": "DEPENDENCY-ADVISORIES.md",
+            "research_brief_markdown": "RESEARCH-BRIEF.md",
+            "research_seeds_json": "RESEARCH-SEEDS.json",
             "research_hypotheses_json": "RESEARCH-HYPOTHESES.json",
             "research_attempts_json": "RESEARCH-ATTEMPTS.json",
             "exploit_primitives_json": "EXPLOIT-PRIMITIVES.json",
@@ -2374,6 +2735,8 @@ def _run_markdown(summary: dict[str, Any]) -> str:
 - `THREAT_MODEL.md`
 - `DEPENDENCY-ADVISORIES.json`
 - `DEPENDENCY-ADVISORIES.md`
+- `RESEARCH-BRIEF.md`
+- `RESEARCH-SEEDS.json`
 - `RESEARCH-HYPOTHESES.json`
 - `RESEARCH-ATTEMPTS.json`
 - `EXPLOIT-PRIMITIVES.json`

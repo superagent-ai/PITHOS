@@ -68,6 +68,26 @@ def _research_stage_response(
     if prefix in empty_tags:
         tag = empty_tags[prefix]
         return f"<{tag}>[]</{tag}>"
+    if prefix == "[repo:research:brief]":
+        return (
+            "<research_brief_markdown>\n"
+            "# Research Brief\n\nPrior art tenant bypass.\n"
+            "</research_brief_markdown>\n"
+            "<research_seeds_json>"
+            '{"architecture_edges":[{"source":"app.ts","target":"admin_action",'
+            '"trust_boundary":"user -> admin","security_invariant":"auth required",'
+            '"evidence_files":["app.ts"]}],'
+            '"trust_boundaries":[],"security_invariants":[],'
+            '"prior_art":[{"topic":"Prior art tenant bypass","source_or_cve":"writeup",'
+            '"relevance":"tenant flows","research_angle":"route mismatch",'
+            '"affected_components":["app.ts"]}],'
+            '"seed_hypotheses":[{"objective":"Tenant bypass","candidate_files":["app.ts"],'
+            '"priority":"high"}],'
+            '"research_targets":[{"path_or_symbol":"admin_action","reason":"admin surface",'
+            '"linked_seed_ids":["H001"]}],'
+            '"negative_space":[]}'
+            "</research_seeds_json>"
+        )
     if prefix == "[repo:research:primitives]":
         return f"<exploit_primitives_json>{json.dumps(primitives or [])}</exploit_primitives_json>"
     if prefix == "[repo:research:daisy]":
@@ -366,6 +386,13 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
             assert "P001" not in kwargs["prompt"]
             assert "<chain_candidates_json>" in kwargs["prompt"]
             assert "CC001" in kwargs["prompt"]
+        if prefix == "[repo:scan]":
+            assert "<research_brief_markdown>" in kwargs["prompt"]
+            assert "Prior art tenant bypass" in kwargs["prompt"]
+            assert "<research_seeds_json>" in kwargs["prompt"]
+        if prefix == "[repo:research:hypotheses]":
+            assert "Use `research_seeds_json.seed_hypotheses`" in kwargs["prompt"]
+            assert "Prior art tenant bypass" in kwargs["prompt"]
         research_response = _research_stage_response(
             prefix,
             primitives=primitives,
@@ -381,6 +408,27 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
         if prefix == "[repo:threat]":
             return (
                 "<threat_model_markdown>\n# Threat Model\n\nAuth surface.\n</threat_model_markdown>",
+                None,
+            )
+        if prefix == "[repo:research:brief]":
+            return (
+                "<research_brief_markdown>\n"
+                "# Research Brief\n\nPrior art tenant bypass.\n"
+                "</research_brief_markdown>\n"
+                "<research_seeds_json>"
+                '{"architecture_edges":[{"source":"app.ts","target":"admin_action",'
+                '"trust_boundary":"user -> admin","security_invariant":"auth required",'
+                '"evidence_files":["app.ts"]}],'
+                '"trust_boundaries":[],"security_invariants":[],'
+                '"prior_art":[{"topic":"Prior art tenant bypass","source_or_cve":"writeup",'
+                '"relevance":"tenant flows","research_angle":"route mismatch",'
+                '"affected_components":["app.ts"]}],'
+                '"seed_hypotheses":[{"objective":"Tenant bypass","candidate_files":["app.ts"],'
+                '"priority":"high"}],'
+                '"research_targets":[{"path_or_symbol":"admin_action","reason":"admin surface",'
+                '"linked_seed_ids":["H001"]}],'
+                '"negative_space":[]}'
+                "</research_seeds_json>",
                 None,
             )
         if prefix == "[repo:scan]":
@@ -428,6 +476,8 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     assert (result.out_dir / "THREAT_MODEL.md").read_text().startswith("# Threat Model")
     assert (result.out_dir / "DEPENDENCY-ADVISORIES.json").exists()
     assert (result.out_dir / "DEPENDENCY-ADVISORIES.md").exists()
+    assert (result.out_dir / "RESEARCH-BRIEF.md").exists()
+    assert (result.out_dir / "RESEARCH-SEEDS.json").exists()
     assert (result.out_dir / "RESEARCH-HYPOTHESES.json").exists()
     assert (result.out_dir / "RESEARCH-ATTEMPTS.json").exists()
     assert (result.out_dir / "EXPLOIT-PRIMITIVES.json").exists()
@@ -462,10 +512,15 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     assert summary["mode"] == "static"
     assert summary["advisories"]["enabled"] is True
     assert summary["artifacts"]["dependency_advisories_json"] == "DEPENDENCY-ADVISORIES.json"
+    assert summary["artifacts"]["research_brief_markdown"] == "RESEARCH-BRIEF.md"
+    assert summary["artifacts"]["research_seeds_json"] == "RESEARCH-SEEDS.json"
     assert summary["artifacts"]["daisy_primitives_json"] == "DAISY-PRIMITIVES.json"
     assert summary["artifacts"]["chain_candidates_json"] == "CHAIN-CANDIDATES.json"
     assert summary["artifacts"]["daisy_chains_json"] == "DAISY-CHAINS.json"
     assert summary["autoresearch"]["enabled"] is True
+    assert summary["autoresearch"]["counts"]["architecture_edges"] == 1
+    assert summary["autoresearch"]["counts"]["prior_art"] == 1
+    assert summary["autoresearch"]["counts"]["seed_hypotheses"] == 1
     assert (
         summary["autoresearch"]["counts"]["daisy_selected_primitives"]
         == repo_runner.MAX_DAISY_CHAIN_PRIMITIVES
