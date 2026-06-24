@@ -209,8 +209,18 @@ verification:
   harness:
     write_replay_artifacts: true
     prefer_persona_matrix: true
+  feedback:
+    enabled: true
+    max_iterations: 2
   notes: Use mocked external services only.
 ```
+
+`verification.feedback` is opt-in and bounded. When `--execute-app` is set and a
+profile enables it, PITHOS re-runs static research with the prior runtime
+verdicts as context, up to `max_iterations` passes, while there are still
+blocked or inconclusive findings to chase. The default is a single pass (no
+feedback), so behavior is unchanged unless a profile opts in. Per-pass feedback
+is recorded in `feedback-summary.json`.
 
 ## Output
 
@@ -238,6 +248,7 @@ Artifacts are written under `results/<repo>/<timestamp>/`:
 - `TRIAGE.md`
 - `RUN.md`
 - `run-summary.json`
+- `feedback-summary.json` when the opt-in runtime feedback loop runs
 - `verify/environment-summary.json`
 - `verify/RUNTIME-SETUP.md` when live setup is incomplete
 - `verify/runtime-summary.json`
@@ -257,6 +268,24 @@ Each `VULN-FINDINGS.json` finding includes a `github_advisory` object shaped as
 a GitHub repository security advisory draft, with `summary`, `description`,
 `severity`, `cwe_ids`, `vulnerabilities`, and optional CVE/CVSS/credit fields.
 
+## Eval
+
+Measure finding quality against a labeled corpus so prompt, oracle, and
+orchestration changes can be judged on recall/precision instead of vibes.
+
+```bash
+# Score existing run artifacts (provider-free):
+pithos eval eval/corpus
+
+# Run static scans for each case first, then score:
+pithos eval eval/corpus --run --provider openai --model gpt-5.5
+```
+
+Each `eval/corpus/<case>/case.yaml` labels the findings PITHOS should produce for
+a target repo. The harness writes `EVAL-SUMMARY.json` and `EVAL-SUMMARY.md` with
+recall, a precision proxy, and runtime-verdict accuracy. See
+[eval/README.md](eval/README.md) for the schema.
+
 ## Notes
 
 - Target repositories are mounted read-only in Docker mode. Local sandbox mode
@@ -268,4 +297,6 @@ a GitHub repository security advisory draft, with `summary`, `description`,
 - Firecrawl is installed only for `--web` runs and is optional model web context. Advisory lookup does not depend on Firecrawl.
 - Static-only runs report verification as `completed_static_only` when runtime probes are intentionally disabled.
 - Live verification runs target code only in a disposable copied workspace, never in the original checkout.
+- Deterministic source oracles generalize to arbitrary repos: when a repo-specific oracle's files are absent, PITHOS falls back to a general signature oracle over the files a finding cites.
+- The runtime feedback loop is opt-in via `verification.feedback` and bounded by `max_iterations`; it does not add new CLI flags.
 

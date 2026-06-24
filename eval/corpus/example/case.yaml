@@ -1,0 +1,42 @@
+# Example PITHOS eval case.
+#
+# A case labels the findings PITHOS should produce for one target repo so the
+# scorer can compute recall/precision against real run artifacts.
+#
+# Score existing artifacts (provider-free):
+#   pithos eval eval/corpus
+#
+# Or run static scans first, then score:
+#   pithos eval eval/corpus --run --provider openai --model gpt-5.5
+id: example-auth-bypass
+
+# Local path or GitHub URL. Used to locate results/<repo>/<timestamp>/ and,
+# with --run, to scan the target.
+repo: /path/to/target-repo
+# ref: main
+
+# Optionally point directly at a run directory (absolute, or relative to
+# --results-dir) instead of auto-selecting the latest run for `repo`.
+# results: target-repo/20260624T120000Z
+
+expected_findings:
+  - id: missing-admin-auth
+    category: authorization bypass
+    files:
+      - "app/api/admin/**/route.ts"
+    title_keywords:
+      - admin
+      - auth
+    severity: high
+    # Optional: require triage to have confirmed this finding.
+    require_confirmed: true
+    # Optional: require a specific runtime verdict from live verification.
+    expected_runtime: confirmed_runtime
+
+# Findings the run should NOT confirm. Each confirmed match lowers the
+# precision proxy.
+known_false_positives:
+  - id: benign-health-route
+    category: information disclosure
+    files:
+      - "app/api/health/route.ts"

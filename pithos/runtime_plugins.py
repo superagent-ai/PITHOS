@@ -61,15 +61,15 @@ class VerifierPlugin(Protocol):
 def select_plugin(profile: AppRuntimeProfile, finding: RuntimeFinding) -> VerifierPlugin:
     text = " ".join([finding.title, finding.category, *finding.files, *finding.evidence]).lower()
     if "oauth" in text and "organization" in text:
-        return OAuthSubjectVerifier(profile)
+        return _oracle_or_generic(profile, OAuthSubjectVerifier)
     if "webhook" in text and ("ssrf" in text or "dns" in text or "outbound" in text):
-        return WebhookSsrfVerifier(profile)
+        return _oracle_or_generic(profile, WebhookSsrfVerifier)
     if "event" in text and ("cross-organization" in text or "customer" in text or "member" in text):
-        return EventTenantVerifier(profile)
+        return _oracle_or_generic(profile, EventTenantVerifier)
     if "image-resizer" in text or ("s3" in text and "image" in text):
-        return MediaProcessingVerifier(profile)
+        return _oracle_or_generic(profile, MediaProcessingVerifier)
     if "scope" in text and any(word in text for word in ("payout", "account", "read")):
-        return TokenScopeVerifier(profile)
+        return _oracle_or_generic(profile, TokenScopeVerifier)
     if profile.database.get("type") in {"supabase", "postgres", "postgresql"} and any(
         f.startswith("supabase/migrations/") for f in finding.files
     ):
@@ -366,6 +366,9 @@ class SourceOracleVerifier:
     name = "source_oracle"
     objective = "Verify a finding-specific source invariant with a deterministic oracle."
     kind = "generic_source_oracle"
+    # Repo-relative files this oracle hard-depends on. When any are absent the
+    # finding is routed to the GenericSourceOracleVerifier instead.
+    REQUIRED_FILES: tuple[str, ...] = ()
 
     def __init__(self, profile: AppRuntimeProfile):
         self.profile = profile
@@ -430,10 +433,235 @@ class SourceOracleVerifier:
         )
 
 
+# General source signatures keyed by vulnerability class. These are heuristic
+# regex checks applied to the files a finding actually cites, so the oracle
+# generalizes to arbitrary repositories instead of hardcoded paths.
+_GENERIC_SIGNATURES: dict[str, dict[str, tuple[str, ...]]] = {
+    "authz": {
+        "vulnerable": (
+            r"export\s+(?:async\s+)?function\s+(?:GET|POST|PUT|PATCH|DELETE)",
+            r"@(?:router|app|blueprint)\.(?:get|post|put|patch|delete)\s*\(",
+            r"\b(?:app|router)\.(?:get|post|put|patch|delete)\s*\(",
+        ),
+        "safe": (
+            r"require[_-]?auth",
+            r"require[_-]?user",
+            r"getServerSession",
+            r"\bauthorize\b",
+            r"\bpermission",
+            r"login_required",
+            r"current[_-]?user",
+            r"\brole\b",
+            r"verify[_-]?token",
+        ),
+    },
+    "ssrf": {
+        "vulnerable": (
+            r"requests\.(?:get|post|put|delete)\s*\(",
+            r"httpx\.(?:AsyncClient|get|post)\b",
+            r"\bfetch\s*\(",
+            r"urlopen\s*\(",
+            r"\.post\(\s*[\w.]*url",
+        ),
+        "safe": (
+            r"is_blocked",
+            r"allow[_-]?list",
+            r"validate[_-]?url",
+            r"\bssrf\b",
+            r"block[_-]?private",
+            r"ipaddress",
+            r"getaddrinfo",
+            r"resolve\(",
+        ),
+    },
+    "tenant": {
+        "vulnerable": (
+            r"\.in_\(\s*select\(",
+            r"organization_id\s*=\s*[^=]",
+            r"tenant_id\s*=\s*[^=]",
+        ),
+        "safe": (
+            r"organization_id\s*==",
+            r"==\s*organization_id",
+            r"tenant_id\s*==",
+            r"==\s*tenant_id",
+            r"ForeignKeyConstraint",
+            r"where[^\n]*organization_id",
+        ),
+    },
+    "scope": {
+        "vulnerable": (
+            r"scopes?\s*&",
+            r"any\([^)]*scope",
+            r"read[_-][^\n]*write",
+        ),
+        "safe": (
+            r"required_scopes\s*==",
+            r"write[_-]?only",
+            r"\bscope\s*==",
+            r"issubset",
+        ),
+    },
+    "media": {
+        "vulnerable": (
+            r"Image\.open",
+            r"\.read\(\)",
+            r"decompress",
+        ),
+        "safe": (
+            r"MAX_IMAGE_PIXELS",
+            r"DecompressionBomb",
+            r"ContentLength",
+            r"head_object",
+            r"max[_-]?size",
+            r"size[^\n]*limit",
+        ),
+    },
+}
+
+
+def _generic_signature_class(finding: RuntimeFinding) -> str:
+    text = " ".join(
+        [
+            finding.title,
+            finding.category,
+            finding.exploit_scenario,
+            *finding.evidence,
+            *finding.files,
+        ]
+    ).lower()
+    if ("ssrf" in text or "webhook" in text) and any(
+        word in text for word in ("ssrf", "dns", "outbound", "url", "request")
+    ):
+        return "ssrf"
+    if any(
+        word in text
+        for word in ("tenant", "organization", "cross-organization", "customer", "member", "rls")
+    ):
+        return "tenant"
+    if "scope" in text and any(
+        word in text for word in ("payout", "account", "token", "read", "write")
+    ):
+        return "scope"
+    if any(word in text for word in ("image", "resizer", "decompress", "media", "s3")):
+        return "media"
+    if any(word in text for word in ("oauth", "auth", "permission", "login", "session", "access")):
+        return "authz"
+    return ""
+
+
+class GenericSourceOracleVerifier(SourceOracleVerifier):
+    """Deterministic source oracle that works on the files a finding cites.
+
+    Unlike the repo-specific oracles, this verifier never hardcodes paths. It
+    classifies the finding into a vulnerability class and applies general regex
+    signatures to the cited files, returning a heuristic confirmed/not-reproduced
+    verdict (medium confidence) or inconclusive when signals are absent.
+    """
+
+    name = "generic_source_oracle"
+    kind = "generic_source_signature"
+    objective = "Verify a finding using general source signatures over the files it cites."
+
+    def _verify_source(self, finding: RuntimeFinding, plan: VerificationPlan) -> RuntimeVerdict:
+        inspected: list[str] = []
+        blobs: list[str] = []
+        for rel in finding.files:
+            text = self._read(rel)
+            if text:
+                inspected.append(rel)
+                blobs.append(f"# file: {rel}\n{text}")
+        if not inspected:
+            return RuntimeVerdict(
+                finding_id=finding.id,
+                title=finding.title,
+                plugin=self.name,
+                status=RUNTIME_BLOCKED,
+                confidence="low",
+                evidence=["None of the finding's cited files were found in the checkout."],
+                error="cited files not found",
+                plan=plan.to_dict(),
+            )
+
+        sig_class = _generic_signature_class(finding)
+        signatures = _GENERIC_SIGNATURES.get(sig_class)
+        if not signatures:
+            return RuntimeVerdict(
+                finding_id=finding.id,
+                title=finding.title,
+                plugin=self.name,
+                status=RUNTIME_INCONCLUSIVE,
+                confidence="low",
+                evidence=[
+                    f"No general signature class matched (class={sig_class or 'unknown'}).",
+                    f"Inspected files: {', '.join(inspected)}.",
+                ],
+                plan=plan.to_dict(),
+            )
+
+        blob = "\n\n".join(blobs)
+        vulnerable_hits = [p for p in signatures["vulnerable"] if re.search(p, blob, re.IGNORECASE)]
+        safe_hits = [p for p in signatures["safe"] if re.search(p, blob, re.IGNORECASE)]
+        evidence = [
+            f"Generic source oracle class: {sig_class}.",
+            f"Inspected files: {', '.join(inspected)}.",
+            f"Vulnerable signal patterns matched: {len(vulnerable_hits)}.",
+            f"Safe/mitigation signal patterns matched: {len(safe_hits)}.",
+        ]
+        if vulnerable_hits and not safe_hits:
+            return RuntimeVerdict(
+                finding_id=finding.id,
+                title=finding.title,
+                plugin=self.name,
+                status=RUNTIME_CONFIRMED,
+                confidence="medium",
+                evidence=evidence
+                + ["A vulnerable source signal is present with no offsetting mitigation signal."],
+                plan=plan.to_dict(),
+            )
+        if safe_hits:
+            return RuntimeVerdict(
+                finding_id=finding.id,
+                title=finding.title,
+                plugin=self.name,
+                status=RUNTIME_NOT_REPRODUCED,
+                confidence="medium",
+                evidence=evidence + ["A mitigation signal is present in the cited source."],
+                plan=plan.to_dict(),
+            )
+        return RuntimeVerdict(
+            finding_id=finding.id,
+            title=finding.title,
+            plugin=self.name,
+            status=RUNTIME_INCONCLUSIVE,
+            confidence="low",
+            evidence=evidence + ["No decisive source signal matched for this class."],
+            plan=plan.to_dict(),
+        )
+
+
+def _oracle_files_present(profile: AppRuntimeProfile, oracle_cls: type) -> bool:
+    required = getattr(oracle_cls, "REQUIRED_FILES", ())
+    return bool(required) and all((profile.repo_path / rel).exists() for rel in required)
+
+
+def _oracle_or_generic(
+    profile: AppRuntimeProfile,
+    oracle_cls: type,
+) -> VerifierPlugin:
+    if _oracle_files_present(profile, oracle_cls):
+        return oracle_cls(profile)
+    return GenericSourceOracleVerifier(profile)
+
+
 class OAuthSubjectVerifier(SourceOracleVerifier):
     name = "oauth_subject"
     kind = "oauth_organization_subject_binding"
     objective = "Verify that OAuth organization-subject resolution binds user membership to the requested organization."
+    REQUIRED_FILES = (
+        "server/polar/oauth2/grants/authorization_code.py",
+        "server/polar/oauth2/grants/web.py",
+    )
 
     def _verify_source(self, finding: RuntimeFinding, plan: VerificationPlan) -> RuntimeVerdict:
         paths = [
@@ -491,6 +719,10 @@ class TokenScopeVerifier(SourceOracleVerifier):
     name = "token_scope"
     kind = "read_scope_write_endpoint"
     objective = "Verify that mutating account/payout endpoints require write scopes, not read-or-write scope sets."
+    REQUIRED_FILES = (
+        "server/polar/auth/dependencies.py",
+        "server/polar/authz/dependencies.py",
+    )
 
     def _verify_source(self, finding: RuntimeFinding, plan: VerificationPlan) -> RuntimeVerdict:
         auth = self._read("server/polar/auth/dependencies.py")
@@ -577,6 +809,10 @@ class WebhookSsrfVerifier(SourceOracleVerifier):
     objective = (
         "Verify whether webhook delivery revalidates DNS/IP destinations before outbound requests."
     )
+    REQUIRED_FILES = (
+        "server/polar/webhook/schemas.py",
+        "server/polar/webhook/tasks.py",
+    )
 
     def _verify_source(self, finding: RuntimeFinding, plan: VerificationPlan) -> RuntimeVerdict:
         schemas = self._read("server/polar/webhook/schemas.py")
@@ -641,6 +877,7 @@ class EventTenantVerifier(SourceOracleVerifier):
     name = "event_tenant"
     kind = "event_customer_member_org_binding"
     objective = "Verify that event customer/member identifiers are validated against the same organization as the event."
+    REQUIRED_FILES = ("server/polar/event/service.py",)
 
     def _verify_source(self, finding: RuntimeFinding, plan: VerificationPlan) -> RuntimeVerdict:
         service = self._read("server/polar/event/service.py")
@@ -718,6 +955,7 @@ class MediaProcessingVerifier(SourceOracleVerifier):
     name = "media_processing"
     kind = "image_resizer_resource_limits"
     objective = "Verify that image resizing enforces source object and decompression limits before full reads/parsing."
+    REQUIRED_FILES = ("lambda/image-resizer/handler.py",)
 
     def _verify_source(self, finding: RuntimeFinding, plan: VerificationPlan) -> RuntimeVerdict:
         handler = self._read("lambda/image-resizer/handler.py")

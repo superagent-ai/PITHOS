@@ -543,6 +543,37 @@ def _runtime_coverage(verdicts: list[RuntimeVerdict]) -> dict[str, Any]:
     }
 
 
+def summarize_runtime_feedback(result: RuntimeVerifyResult) -> dict[str, Any]:
+    """Compact runtime verdicts for re-seeding a static feedback pass."""
+    by_status: dict[str, list[dict[str, Any]]] = {}
+    for verdict in result.verdicts:
+        by_status.setdefault(verdict.status, []).append(
+            {
+                "finding_id": verdict.finding_id,
+                "title": verdict.title,
+                "plugin": verdict.plugin,
+                "confidence": verdict.confidence,
+                "evidence": list(verdict.evidence[:3]),
+            }
+        )
+    return {
+        "status": result.status,
+        "counts": _counts(result.verdicts),
+        "confirmed_runtime": by_status.get("confirmed_runtime", []),
+        "not_reproduced": by_status.get("not_reproduced", []),
+        "blocked": by_status.get("blocked", []),
+        "inconclusive_runtime": by_status.get("inconclusive_runtime", []),
+    }
+
+
+def runtime_feedback_has_unresolved(feedback: dict[str, Any]) -> bool:
+    """Return True when a feedback pass still has blocked/inconclusive verdicts to chase."""
+    counts = feedback.get("counts") if isinstance(feedback, dict) else None
+    if not isinstance(counts, dict):
+        return False
+    return bool(counts.get("blocked")) or bool(counts.get("inconclusive_runtime"))
+
+
 def _summary_status(verdicts: list[RuntimeVerdict], *, execute_app: bool) -> str:
     if any(v.status == "confirmed_runtime" for v in verdicts):
         return "runtime_findings_confirmed"

@@ -10,6 +10,7 @@ from threading import Thread
 from types import SimpleNamespace
 
 from pithos import runtime_plugins
+from pithos import runtime_verifier
 from pithos.computer_use import (
     IMAGE_MODEL_ENV,
     IMAGE_PROVIDER_ENV,
@@ -18,7 +19,7 @@ from pithos.computer_use import (
 )
 from pithos.events import EventSink
 from pithos.env_discovery import env_hint_report_from_agent_audit
-from pithos.runtime_artifacts import RuntimeFinding
+from pithos.runtime_artifacts import RuntimeFinding, RuntimeVerdict
 from pithos.runtime_profile import AppRuntimeProfile, load_runtime_profile
 from pithos.runtime_verifier import run_runtime_preflight, run_verify_repo
 
@@ -1402,3 +1403,138 @@ if orig_w * orig_h > 25_000_000:
         "media_processing",
     }
     assert [v.status for v in result.verdicts] == ["confirmed_runtime"] * 5
+
+
+def test_generic_source_oracle_confirms_without_hardcoded_paths(tmp_path):
+    repo = tmp_path / "app"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "handler.ts").write_text(
+        "export async function POST(req) { return doThing(req); }\n", encoding="utf-8"
+    )
+    profile = AppRuntimeProfile(repo_path=repo)
+    finding = RuntimeFinding(
+        id="F1",
+        title="Missing auth on admin POST handler",
+        category="authorization bypass",
+        files=["src/handler.ts"],
+    )
+
+    plugin = runtime_plugins.GenericSourceOracleVerifier(profile)
+    verdict = plugin.verify(finding, tmp_path / "out")
+
+    assert plugin.name == "generic_source_oracle"
+    assert verdict.status == "confirmed_runtime"
+
+
+def test_generic_source_oracle_not_reproduced_with_mitigation(tmp_path):
+    repo = tmp_path / "app"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "handler.ts").write_text(
+        "export async function POST(req) { await requireAuth(req); return ok(); }\n",
+        encoding="utf-8",
+    )
+    profile = AppRuntimeProfile(repo_path=repo)
+    finding = RuntimeFinding(
+        id="F1",
+        title="Missing auth on admin POST handler",
+        category="authorization bypass",
+        files=["src/handler.ts"],
+    )
+
+    verdict = runtime_plugins.GenericSourceOracleVerifier(profile).verify(finding, tmp_path / "out")
+
+    assert verdict.status == "not_reproduced"
+
+
+def test_generic_source_oracle_blocks_when_files_missing(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    profile = AppRuntimeProfile(repo_path=repo)
+    finding = RuntimeFinding(
+        id="F1", title="x", category="authorization bypass", files=["does/not/exist.ts"]
+    )
+
+    verdict = runtime_plugins.GenericSourceOracleVerifier(profile).verify(finding, tmp_path / "out")
+
+    assert verdict.status == "blocked"
+
+
+def test_select_plugin_falls_back_to_generic_when_oracle_files_absent(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    profile = AppRuntimeProfile(repo_path=repo)
+    finding = RuntimeFinding(
+        id="F1",
+        title="OAuth organization subject confusion",
+        category="authorization bypass",
+        files=["src/oauth.ts"],
+    )
+
+    plugin = runtime_plugins.select_plugin(profile, finding)
+
+    assert isinstance(plugin, runtime_plugins.GenericSourceOracleVerifier)
+
+
+def test_select_plugin_keeps_specific_oracle_when_files_present(tmp_path):
+    repo = tmp_path / "app"
+    (repo / "server/polar/oauth2/grants").mkdir(parents=True)
+    (repo / "server/polar/oauth2/grants/authorization_code.py").write_text("x\n")
+    (repo / "server/polar/oauth2/grants/web.py").write_text("x\n")
+    profile = AppRuntimeProfile(repo_path=repo)
+    finding = RuntimeFinding(
+        id="F1",
+        title="OAuth organization subject confusion",
+        category="authorization bypass",
+        files=["server/polar/oauth2/grants/authorization_code.py"],
+    )
+
+    plugin = runtime_plugins.select_plugin(profile, finding)
+
+    assert isinstance(plugin, runtime_plugins.OAuthSubjectVerifier)
+
+
+def test_summarize_runtime_feedback_groups_and_flags_unresolved():
+    verdicts = [
+        RuntimeVerdict(
+            finding_id="F1",
+            title="confirmed finding",
+            plugin="generic_source_oracle",
+            status="confirmed_runtime",
+            confidence="high",
+            evidence=["confirmed"],
+        ),
+        RuntimeVerdict(
+            finding_id="F2",
+            title="blocked finding",
+            plugin="live_agent",
+            status="blocked",
+            confidence="low",
+            evidence=["blocked"],
+        ),
+    ]
+    result = SimpleNamespace(verdicts=verdicts, status="completed_with_unverified")
+
+    feedback = runtime_verifier.summarize_runtime_feedback(result)
+
+    assert feedback["counts"]["confirmed_runtime"] == 1
+    assert len(feedback["confirmed_runtime"]) == 1
+    assert len(feedback["blocked"]) == 1
+    assert runtime_verifier.runtime_feedback_has_unresolved(feedback) is True
+
+
+def test_runtime_feedback_resolved_when_all_decided():
+    verdicts = [
+        RuntimeVerdict(
+            finding_id="F1",
+            title="confirmed finding",
+            plugin="generic_source_oracle",
+            status="confirmed_runtime",
+            confidence="high",
+            evidence=["confirmed"],
+        ),
+    ]
+    result = SimpleNamespace(verdicts=verdicts, status="runtime_findings_confirmed")
+
+    feedback = runtime_verifier.summarize_runtime_feedback(result)
+
+    assert runtime_verifier.runtime_feedback_has_unresolved(feedback) is False

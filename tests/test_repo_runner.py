@@ -262,6 +262,81 @@ def test_scan_prompt_targets_broad_candidate_coverage():
     assert "Do not stop after a top-3 shortlist" in prompt
 
 
+def test_scan_prompt_includes_runtime_feedback_section():
+    prompt = repo_runner._scan_prompt(
+        "# Threat Model",
+        8,
+        "No advisories.",
+        runtime_feedback={
+            "counts": {"blocked": 1},
+            "blocked": [{"finding_id": "F9", "title": "blocked thing"}],
+        },
+    )
+
+    assert "Prior Runtime Verification Feedback" in prompt
+    assert "runtime_feedback_json" in prompt
+    assert "F9" in prompt
+
+
+def test_scan_prompt_omits_runtime_feedback_when_absent():
+    prompt = repo_runner._scan_prompt("# Threat Model", 8, "No advisories.")
+
+    assert "Prior Runtime Verification Feedback" not in prompt
+
+
+def test_run_repo_static_threads_runtime_feedback(tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "package.json").write_text("{}\n")
+    seen: dict[str, str] = {}
+
+    async def fake_stage(**kwargs):
+        prefix = kwargs["progress_prefix"]
+        if prefix == "[repo:scan]":
+            seen["scan_prompt"] = kwargs["prompt"]
+        research_response = _research_stage_response(prefix)
+        if research_response is not None:
+            return (research_response, None)
+        if prefix == "[repo:threat]":
+            return ("<threat_model_markdown>\n# Threat\n</threat_model_markdown>", None)
+        if prefix == "[repo:scan]":
+            return (
+                "<findings_json>[]</findings_json><findings_markdown>none</findings_markdown>",
+                None,
+            )
+        if prefix == "[repo:triage]":
+            return (
+                '<triage_json>{"findings":[],"summary":{}}</triage_json>'
+                "<triage_markdown>none</triage_markdown>",
+                None,
+            )
+        raise AssertionError(prefix)
+
+    monkeypatch.setattr(repo_runner, "_run_stage", fake_stage)
+
+    result = asyncio.run(
+        repo_runner.run_repo_static(
+            repo_path=repo,
+            provider="openai",
+            model="gpt-5.5",
+            agent_env={},
+            results_dir=tmp_path / "results",
+            votes=1,
+            max_findings=4,
+            collect_advisories=False,
+            runtime_feedback={
+                "counts": {"blocked": 1},
+                "blocked": [{"finding_id": "F9", "title": "blocked thing"}],
+            },
+        )
+    )
+
+    assert "Prior Runtime Verification Feedback" in seen["scan_prompt"]
+    assert "F9" in seen["scan_prompt"]
+    summary = json.loads((result.out_dir / "run-summary.json").read_text())
+    assert summary["feedback"]["applied"] is True
+
+
 def test_chain_candidates_reuse_primitive_capabilities():
     candidates, metadata = repo_runner._chain_candidates_from_primitives(
         [

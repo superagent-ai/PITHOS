@@ -226,3 +226,50 @@ verification:
 These fields are advisory profile data, not new command-line options. Secrets
 still come from the process environment, CI secret store, or Cursor-style
 environment secrets; do not put secret values in `.pithos/runtime.yaml`.
+
+Deterministic source oracles generalize to arbitrary repositories. When a
+repo-specific oracle's required files are absent, PITHOS routes the finding to a
+general signature oracle that inspects only the files the finding cites, so
+confirmation is not limited to one hardcoded project layout.
+
+### Runtime Feedback Loop
+
+The static-to-runtime feedback loop is opt-in and configured in the runtime
+profile, not via new CLI flags:
+
+```yaml
+verification:
+  execute_app: true
+  feedback:
+    enabled: true
+    max_iterations: 2
+```
+
+It only activates with `--execute-app`. After verification, while there are
+blocked or inconclusive findings and passes remain, PITHOS re-runs static
+research with the prior runtime verdicts injected as context. `max_iterations`
+defaults to `1` (no extra pass), so behavior is unchanged unless a profile opts
+in. Each pass is recorded in `feedback-summary.json`.
+
+## Eval
+
+`pithos eval <corpus>` scores run artifacts against a labeled corpus.
+
+```bash
+# Score existing artifacts (provider-free):
+pithos eval eval/corpus
+
+# Run static scans for each case first, then score:
+pithos eval eval/corpus --run --provider openai --model gpt-5.5
+```
+
+Flags:
+
+- `--results-dir`: where run artifacts live (default `results`).
+- `--output`: where to write `EVAL-SUMMARY.json`/`.md` (default `--results-dir`).
+- `--run` / `--no-run`: run static scans before scoring, or score existing
+  artifacts only (default `--no-run`).
+- `--provider`, `--model`, `--pi-config-dir`, `--sandbox-mode`, `--votes`,
+  `--max-findings`: used only with `--run`.
+
+See `eval/README.md` for the corpus schema.

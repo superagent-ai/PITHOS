@@ -5,9 +5,11 @@
 import json
 from types import SimpleNamespace
 
+import pytest
 import yaml
 
 from pithos import cli
+from pithos.runtime_artifacts import RuntimeVerdict
 
 
 def test_run_requires_model(monkeypatch, capsys):
@@ -557,3 +559,138 @@ def test_models_json_provider_satisfies_custom_provider(tmp_path):
     (config / "models.json").write_text('{"providers":{"custom-proxy":{"models":[]}}}\n')
 
     assert cli._provider_auth_status("custom-proxy", config) is True
+
+
+def test_eval_command_scores_existing_artifacts(tmp_path, capsys):
+    corpus = tmp_path / "corpus" / "case1"
+    corpus.mkdir(parents=True)
+    (corpus / "case.yaml").write_text(
+        "id: case1\n"
+        "results: run\n"
+        "expected_findings:\n"
+        "  - id: E1\n"
+        "    category: authorization bypass\n"
+        "    files: ['app/api/admin/route.ts']\n",
+        encoding="utf-8",
+    )
+    run_dir = tmp_path / "results" / "run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "TRIAGE.json").write_text(
+        json.dumps(
+            {
+                "findings": [
+                    {
+                        "id": "F001",
+                        "category": "authorization bypass",
+                        "files": ["app/api/admin/route.ts"],
+                        "title": "admin",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cli.main(
+        [
+            "eval",
+            str(tmp_path / "corpus"),
+            "--results-dir",
+            str(tmp_path / "results"),
+            "--output",
+            str(tmp_path / "out"),
+        ]
+    )
+
+    assert rc == 0
+    assert (tmp_path / "out" / "EVAL-SUMMARY.json").exists()
+    assert "recall:" in capsys.readouterr().out
+
+
+def test_run_help_has_no_feedback_or_eval_flags(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["run", "--help"])
+
+    out = capsys.readouterr().out
+    assert "--feedback" not in out
+    assert "--feedback-loop" not in out
+    assert "--max-iterations" not in out
+    # The existing live-verification flag is unchanged.
+    assert "--execute-app" in out
+
+
+def test_run_feedback_loop_is_bounded_and_injects_feedback(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    profile = tmp_path / "runtime.yaml"
+    profile.write_text(
+        "verification:\n  execute_app: true\n  feedback:\n    enabled: true\n    max_iterations: 2\n"
+    )
+    run_dir = tmp_path / "results" / "repo" / "ts"
+    (run_dir / "verify").mkdir(parents=True)
+    (run_dir / "TRIAGE.json").write_text('{"findings":[]}\n')
+    scan_feedback_args: list = []
+
+    class Source:
+        original = str(repo)
+        path = repo
+        cloned = False
+        auth_used = False
+        ref = None
+
+    class ScanResult:
+        status = "completed"
+        findings = []
+        triage = {"findings": []}
+        out_dir = run_dir
+        errors = []
+        advisory_report = SimpleNamespace(advisories=[], status="completed")
+
+    class VerifyResult:
+        status = "completed_with_unverified"
+        verdicts = [
+            RuntimeVerdict(
+                finding_id="F1",
+                title="blocked finding",
+                plugin="live_agent",
+                status="blocked",
+                confidence="low",
+                evidence=["blocked"],
+            )
+        ]
+
+    class PreflightResult:
+        out_dir = run_dir / "verify"
+        profile = SimpleNamespace(verification={"feedback": {"enabled": True, "max_iterations": 2}})
+
+    async def fake_scan(**kwargs):
+        scan_feedback_args.append(kwargs.get("runtime_feedback"))
+        return ScanResult()
+
+    monkeypatch.setattr(cli, "_resolve_agent_env", lambda provider, pi_config_dir=None: ({}, None))
+    monkeypatch.setattr(cli, "_provider_auth_status", lambda provider, pi_config_dir=None: True)
+    monkeypatch.setattr(cli, "resolve_repo_source", lambda *a, **k: Source())
+    monkeypatch.setattr(cli, "allocate_repo_run_dir", lambda results_dir, repo_path: run_dir)
+    monkeypatch.setattr(cli, "run_runtime_preflight", lambda **kwargs: PreflightResult())
+    monkeypatch.setattr(cli, "run_repo_static", fake_scan)
+    monkeypatch.setattr(cli, "run_verify_repo", lambda **kwargs: VerifyResult())
+
+    rc = cli.main(
+        [
+            "run",
+            str(repo),
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4-5",
+            "--execute-app",
+            "--runtime-profile",
+            str(profile),
+        ]
+    )
+
+    assert rc == 0
+    assert len(scan_feedback_args) == 2
+    assert scan_feedback_args[0] is None
+    assert scan_feedback_args[1] is not None
+    assert (run_dir / "feedback-summary.json").exists()

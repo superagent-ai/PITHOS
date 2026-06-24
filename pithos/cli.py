@@ -32,7 +32,12 @@ from .repo_runner import (
 )
 from .repo_source import DEFAULT_REPO_CACHE, redact_secrets, resolve_repo_source
 from .runtime_template import generate_runtime_profile_template, write_runtime_profile_template
-from .runtime_verifier import run_runtime_preflight, run_verify_repo
+from .runtime_verifier import (
+    run_runtime_preflight,
+    run_verify_repo,
+    runtime_feedback_has_unresolved,
+    summarize_runtime_feedback,
+)
 from . import sandbox
 
 
@@ -271,6 +276,46 @@ def main(argv: list[str] | None = None) -> int:
         help="Print the generated profile instead of writing it",
     )
 
+    p_eval = sub.add_parser("eval", help="Score PITHOS run artifacts against a labeled corpus")
+    p_eval.add_argument("corpus", help="Path to an eval corpus directory")
+    p_eval.add_argument("--results-dir", type=Path, default=Path("results"))
+    p_eval.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Directory for EVAL-SUMMARY artifacts (defaults to --results-dir)",
+    )
+    eval_run = p_eval.add_mutually_exclusive_group()
+    eval_run.add_argument(
+        "--run",
+        dest="run",
+        action="store_true",
+        help="Run static scans for each case before scoring",
+    )
+    eval_run.add_argument(
+        "--no-run",
+        dest="run",
+        action="store_false",
+        help="Score existing run artifacts only (default)",
+    )
+    p_eval.set_defaults(run=False)
+    p_eval.add_argument("--provider", default=os.environ.get("PITHOS_PROVIDER", DEFAULT_PROVIDER))
+    p_eval.add_argument("--model", default=os.environ.get("PITHOS_MODEL"))
+    p_eval.add_argument(
+        "--pi-config-dir",
+        type=Path,
+        default=sandbox.resolve_pi_config_dir(),
+        help="Directory containing Pi auth.json/models.json to mount read-only",
+    )
+    p_eval.add_argument("--repo-cache-dir", type=Path, default=DEFAULT_REPO_CACHE)
+    p_eval.add_argument(
+        "--sandbox-mode",
+        choices=SANDBOX_MODES,
+        default=os.environ.get("PITHOS_SANDBOX_MODE", DEFAULT_SANDBOX_MODE),
+    )
+    p_eval.add_argument("--votes", type=int, default=DEFAULT_REPO_VOTES)
+    p_eval.add_argument("--max-findings", type=int, default=12)
+
     args = parser.parse_args(argv)
     if args.version:
         from importlib.metadata import PackageNotFoundError, version
@@ -289,6 +334,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_runtime_init(args)
         p_runtime.print_help()
         return 0
+    if args.command == "eval":
+        return _cmd_eval(args)
     parser.print_help()
     return 0
 
@@ -439,43 +486,60 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 env_audit_report=env_audit_report,
                 event_sink=event_sink,
             )
-        scan = asyncio.run(
-            run_repo_static(
-                repo_path=repo_path,
-                provider=args.provider,
-                model=args.model,
-                agent_env=agent_env,
-                results_dir=args.results_dir,
-                pi_config_dir=pi_config_dir,
-                votes=args.votes,
-                max_findings=args.max_findings,
-                allow_web=allow_web,
-                collect_advisories=args.advisories,
-                sandbox_mode=args.sandbox_mode,
-                out_dir=run_out_dir,
-                event_sink=event_sink,
-            )
-        )
-        verify = run_verify_repo(
-            triage_path=scan.out_dir / "TRIAGE.json",
+        static_kwargs = dict(
             repo_path=repo_path,
-            profile_path=args.runtime_profile,
-            results_dir=scan.out_dir / "verify",
-            finding_ids=args.finding_ids,
-            execute_app=args.execute_app,
-            allow_inferred_runtime=args.allow_inferred_runtime,
             provider=args.provider,
             model=args.model,
             agent_env=agent_env,
+            results_dir=args.results_dir,
             pi_config_dir=pi_config_dir,
+            votes=args.votes,
+            max_findings=args.max_findings,
+            allow_web=allow_web,
+            collect_advisories=args.advisories,
             sandbox_mode=args.sandbox_mode,
-            computer_use=computer_use,
-            image_provider=image_provider,
-            image_model=image_model,
-            preflight_result=runtime_preflight,
-            env_audit_report=env_audit_report,
+            out_dir=run_out_dir,
             event_sink=event_sink,
         )
+        scan = asyncio.run(run_repo_static(**static_kwargs))
+
+        def _verify_for(scan_result):
+            return run_verify_repo(
+                triage_path=scan_result.out_dir / "TRIAGE.json",
+                repo_path=repo_path,
+                profile_path=args.runtime_profile,
+                results_dir=scan_result.out_dir / "verify",
+                finding_ids=args.finding_ids,
+                execute_app=args.execute_app,
+                allow_inferred_runtime=args.allow_inferred_runtime,
+                provider=args.provider,
+                model=args.model,
+                agent_env=agent_env,
+                pi_config_dir=pi_config_dir,
+                sandbox_mode=args.sandbox_mode,
+                computer_use=computer_use,
+                image_provider=image_provider,
+                image_model=image_model,
+                preflight_result=runtime_preflight,
+                env_audit_report=env_audit_report,
+                event_sink=event_sink,
+            )
+
+        verify = _verify_for(scan)
+        feedback_enabled, max_iterations = _feedback_config(runtime_preflight)
+        feedback_iterations: list[dict] = []
+        iteration = 1
+        while args.execute_app and feedback_enabled and iteration < max_iterations:
+            feedback = summarize_runtime_feedback(verify)
+            feedback_iterations.append({"iteration": iteration, "feedback": feedback})
+            if not runtime_feedback_has_unresolved(feedback):
+                break
+            iteration += 1
+            print(f"  feedback pass: {iteration}/{max_iterations}", file=out)
+            scan = asyncio.run(run_repo_static(**static_kwargs, runtime_feedback=feedback))
+            verify = _verify_for(scan)
+        if feedback_iterations:
+            _write_feedback_summary(scan.out_dir, feedback_iterations, iteration)
     except KeyboardInterrupt:
         raise
     except Exception as e:
@@ -517,6 +581,32 @@ def _cmd_run(args: argparse.Namespace) -> int:
         for err in scan.errors:
             print(f"    - {err}", file=out)
     return 0 if scan.status == "completed" else 2
+
+
+def _feedback_config(preflight_result) -> tuple[bool, int]:
+    """Read the opt-in, bounded feedback loop config from the runtime profile."""
+    profile = getattr(preflight_result, "profile", None)
+    verification = getattr(profile, "verification", None)
+    if not isinstance(verification, dict):
+        return (False, 1)
+    cfg = verification.get("feedback")
+    if not isinstance(cfg, dict):
+        return (False, 1)
+    enabled = bool(cfg.get("enabled"))
+    try:
+        max_iterations = int(cfg.get("max_iterations", 1))
+    except (TypeError, ValueError):
+        max_iterations = 1
+    return (enabled, max(1, max_iterations))
+
+
+def _write_feedback_summary(out_dir: Path, iterations: list[dict], total: int) -> Path:
+    path = out_dir / "feedback-summary.json"
+    path.write_text(
+        json.dumps({"iterations_run": total, "iterations": iterations}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return path
 
 
 def _resolve_web_flag(args: argparse.Namespace) -> bool:
@@ -576,6 +666,84 @@ def _cmd_runtime_init(args: argparse.Namespace) -> int:
     except Exception as e:
         print(f"error: could not initialize runtime profile: {e}", file=sys.stderr)
         return 1
+    return 0
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    from . import eval as pithos_eval
+
+    try:
+        cases = pithos_eval.load_corpus(args.corpus)
+    except pithos_eval.EvalError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+    if args.run:
+        rc = _eval_run_cases(args, cases)
+        if rc != 0:
+            return rc
+
+    try:
+        summary = pithos_eval.score_corpus(args.corpus, args.results_dir)
+    except pithos_eval.EvalError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    out_dir = args.output or args.results_dir
+    json_path, _md_path = pithos_eval.write_eval_report(out_dir, summary)
+
+    print("PITHOS eval")
+    print(f"  cases:             {summary['cases']}")
+    print(f"  expected findings: {summary['expected_total']}")
+    print(f"  true positives:    {summary['true_positives']}")
+    print(f"  recall:            {summary['recall']}")
+    print(f"  precision (proxy): {summary['precision_proxy']}")
+    print(f"  f1 (proxy):        {summary['f1_proxy']}")
+    if summary["runtime_accuracy"] is not None:
+        print(f"  runtime accuracy:  {summary['runtime_accuracy']}")
+    print(f"  report:            {json_path}")
+    return 0
+
+
+def _eval_run_cases(args: argparse.Namespace, cases: list) -> int:
+    if not args.model:
+        print("error: --model required with --run (or set PITHOS_MODEL)", file=sys.stderr)
+        return 1
+    pi_config_dir = sandbox.resolve_pi_config_dir(args.pi_config_dir)
+    agent_env, auth_error = _resolve_agent_env(args.provider, pi_config_dir)
+    if auth_error:
+        print(auth_error, file=sys.stderr)
+        return 1
+    if not _provider_auth_status(args.provider, pi_config_dir):
+        print(
+            f"error: no Pi auth found for provider {args.provider!r}.",
+            file=sys.stderr,
+        )
+        return 1
+    for case in cases:
+        if not case.repo:
+            print(f"warning: eval case {case.id!r} has no repo; skipping --run", file=sys.stderr)
+            continue
+        try:
+            source = resolve_repo_source(case.repo, cache_dir=args.repo_cache_dir, ref=case.ref)
+        except Exception as e:
+            print(
+                f"warning: eval case {case.id!r}: could not resolve repo: {redact_secrets(str(e))}",
+                file=sys.stderr,
+            )
+            continue
+        asyncio.run(
+            run_repo_static(
+                repo_path=source.path,
+                provider=args.provider,
+                model=args.model,
+                agent_env=agent_env,
+                results_dir=args.results_dir,
+                pi_config_dir=pi_config_dir,
+                votes=args.votes,
+                max_findings=args.max_findings,
+                sandbox_mode=args.sandbox_mode,
+            )
+        )
     return 0
 
 

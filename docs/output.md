@@ -40,6 +40,7 @@ results/<repo>/<timestamp>/
 - `TRIAGE.md`: readable companion report for triage.
 - `run-summary.json`: machine-readable run summary.
 - `RUN.md`: readable run summary.
+- `feedback-summary.json`: per-pass runtime feedback when the opt-in feedback loop runs.
 
 Dependency advisory lookup runs before the Pi static scan. It uses exact versions
 from supported manifests and lockfiles, queries OSV, and passes a compact summary
@@ -48,7 +49,8 @@ recorded in the advisory artifacts and run summary.
 
 `run-summary.json` includes additive `autoresearch.coverage` metadata for covered
 and uncovered research targets, architecture edges, negative space, blocked
-attempts, execution-path attempts, and structured harness plans.
+attempts, execution-path attempts, and structured harness plans. It also includes
+a `feedback` block recording whether prior runtime feedback was applied to the run.
 
 ## Runtime Verification
 
@@ -118,7 +120,15 @@ verification:
   harness:
     write_replay_artifacts: true
     prefer_persona_matrix: true
+  feedback:
+    enabled: true
+    max_iterations: 2
 ```
+
+`verification.feedback` is opt-in and bounded. When `--execute-app` is enabled and
+a profile turns it on, PITHOS re-runs static research with the prior runtime
+verdicts as context for up to `max_iterations` passes (default `1` = no extra
+pass), recording each pass in `feedback-summary.json`.
 
 `environment.sandbox` accepts `docker` or `local`. Docker is isolated and remains
 the default; local runs setup commands and live verification agents directly in

@@ -1306,7 +1306,9 @@ def _research_brief_prompt(
     stack: dict[str, Any],
     threat_model: str,
     dependency_advisory_summary: str,
+    runtime_feedback: dict[str, Any] | None = None,
 ) -> str:
+    feedback_section = _runtime_feedback_prompt_section(runtime_feedback)
     return f"""\
 ## Objective
 
@@ -1339,6 +1341,7 @@ research angles.
 {dependency_advisory_summary}
 </dependency_advisory_summary>
 
+{feedback_section}\
 ## Instructions
 
 Do not ask questions. Do not execute project code. Use static inspection only.
@@ -1402,6 +1405,23 @@ def _research_context_prompt_section(research_brief: str, research_seeds: dict[s
 """
 
 
+def _runtime_feedback_prompt_section(runtime_feedback: dict[str, Any] | None) -> str:
+    if not runtime_feedback:
+        return ""
+    return f"""\
+## Prior Runtime Verification Feedback
+
+A previous verification pass produced these runtime verdicts. Use them to refine this pass:
+drop or downgrade findings the runtime disproved, deepen confirmed exploit paths, and propose
+new angles around blocked or inconclusive results. Do not repeat disproven claims.
+
+<runtime_feedback_json>
+{_json_for_prompt(runtime_feedback)}
+</runtime_feedback_json>
+
+"""
+
+
 def _finding_breadth_target(max_findings: int) -> int:
     return max(0, min(max_findings, DEFAULT_FINDING_BREADTH_TARGET))
 
@@ -1412,8 +1432,10 @@ def _scan_prompt(
     dependency_advisory_summary: str,
     research_brief: str = "",
     research_seeds: dict[str, Any] | None = None,
+    runtime_feedback: dict[str, Any] | None = None,
 ) -> str:
     research_section = _research_context_prompt_section(research_brief, research_seeds or {})
+    feedback_section = _runtime_feedback_prompt_section(runtime_feedback)
     breadth_target = _finding_breadth_target(max_findings)
     return f"""\
 ## Objective
@@ -1439,6 +1461,7 @@ coverage limitation in `<findings_markdown>`.
 </dependency_advisory_summary>
 
 {research_section}\
+{feedback_section}\
 ## Instructions
 
 Do not ask questions. Do not execute project code. Use static inspection only.
@@ -2581,6 +2604,7 @@ async def _run_research_brief_stage(
     allow_web: bool,
     backend: ExecutionBackend,
     event_sink: EventSinkLike,
+    runtime_feedback: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any], list[str]]:
     text, err = await _run_stage(
         prompt=_research_brief_prompt(
@@ -2588,6 +2612,7 @@ async def _run_research_brief_stage(
             stack,
             threat_model,
             dependency_advisory_summary,
+            runtime_feedback=runtime_feedback,
         ),
         provider=provider,
         model=model,
@@ -2993,6 +3018,7 @@ async def run_repo_static(
     collect_advisories: bool = True,
     sandbox_mode: str = "docker",
     out_dir: Path | None = None,
+    runtime_feedback: dict[str, Any] | None = None,
     event_sink: EventSinkLike = NULL_EVENT_SINK,
 ) -> RepoRunResult:
     start = time.time()
@@ -3083,6 +3109,7 @@ async def run_repo_static(
         allow_web=allow_web,
         backend=backend,
         event_sink=event_sink,
+        runtime_feedback=runtime_feedback,
     )
     _write(
         out_dir / "RESEARCH-BRIEF.md",
@@ -3106,6 +3133,7 @@ async def run_repo_static(
             advisory_summary,
             research_brief,
             research_seeds,
+            runtime_feedback=runtime_feedback,
         ),
         provider=provider,
         model=model,
@@ -3323,6 +3351,10 @@ async def run_repo_static(
             },
             "coverage": autoresearch_coverage,
             "errors": research["errors"],
+        },
+        "feedback": {
+            "applied": runtime_feedback is not None,
+            "input": runtime_feedback or {},
         },
         "counts": {
             "candidate_findings": len(findings),
