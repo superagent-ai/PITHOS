@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from . import agent_image, docker_ops, sandbox as agent_sandbox
 from .agent import parse_xml_tag, run_agent, run_agent_process
@@ -73,6 +76,10 @@ def select_plugin(profile: AppRuntimeProfile, finding: RuntimeFinding) -> Verifi
         return SqlRlsVerifier(profile)
     if any(word in text for word in ("rls", "policy", "tenant", "billing", "credit_balance")):
         return SqlRlsVerifier(profile)
+    if profile.verification.get("execute_app") and _finding_harness_plan(finding):
+        return HarnessReplayVerifier(profile)
+    if _route_from_finding(finding):
+        return HttpApiVerifier(profile)
     if profile.verification.get("execute_app"):
         return LiveAgentVerifier(profile)
     return HttpApiVerifier(profile)
@@ -778,6 +785,7 @@ class LiveAgentVerifier:
         self.profile = profile
 
     def make_plan(self, finding: RuntimeFinding) -> VerificationPlan:
+        harness_plan = _finding_harness_plan(finding)
         return VerificationPlan(
             finding_id=finding.id,
             plugin=self.name,
@@ -796,6 +804,7 @@ class LiveAgentVerifier:
                 "install": self.profile.install_command,
                 "start": self.profile.start_command,
                 "healthcheck": self.profile.healthcheck_url,
+                "harness_plan": harness_plan,
             },
             oracle={
                 "confirmed_runtime": "The agent reproduced the unsafe behavior with live evidence.",
@@ -819,6 +828,9 @@ class LiveAgentVerifier:
             expected_safe_signal=str(plan.oracle["not_reproduced"]),
         )
         write_runtime_json(finding_dir / "probe.json", probe)
+        harness_plan = _finding_harness_plan(finding)
+        if harness_plan:
+            _write_harness_artifacts(finding_dir, finding, harness_plan)
 
         if not self.profile.verification.get("execute_app"):
             verdict = self._blocked(finding, plan, "app execution not enabled")
@@ -843,6 +855,8 @@ class LiveAgentVerifier:
                     plan=plan.to_dict(),
                 )
 
+        if harness_plan:
+            _attach_harness_artifacts(verdict)
         verdict.timings[self.name] = time.time() - start
         write_runtime_json(finding_dir / "verdict.json", verdict)
         _write_verdict_markdown(finding_dir / "VERDICT.md", verdict)
@@ -1095,6 +1109,39 @@ class LiveAgentVerifier:
         )
 
 
+class HarnessReplayVerifier(LiveAgentVerifier):
+    name = "harness_replay"
+
+    def make_plan(self, finding: RuntimeFinding) -> VerificationPlan:
+        harness_plan = _finding_harness_plan(finding)
+        return VerificationPlan(
+            finding_id=finding.id,
+            plugin=self.name,
+            objective=(
+                "Replay the structured exploit harness plan in a disposable runtime workspace "
+                "and capture proof-of-concept evidence."
+            ),
+            preconditions=[
+                "Live verification was explicitly enabled.",
+                "Runtime profile preflight completed successfully.",
+                "The finding includes a structured recommended_verification harness plan.",
+                "Replay uses only configured local, staging, mock, or loopback resources.",
+            ],
+            probe={
+                "kind": "structured_harness_replay",
+                "install": self.profile.install_command,
+                "start": self.profile.start_command,
+                "healthcheck": self.profile.healthcheck_url,
+                "harness_plan": harness_plan,
+            },
+            oracle={
+                "confirmed_runtime": "Harness replay reproduced the unsafe behavior.",
+                "not_reproduced": "Harness replay observed the expected safe rejection.",
+                "inconclusive_runtime": "Harness replay could not reach a reliable conclusion.",
+            },
+        )
+
+
 class HttpApiVerifier:
     name = "http_api"
 
@@ -1102,20 +1149,24 @@ class HttpApiVerifier:
         self.profile = profile
 
     def make_plan(self, finding: RuntimeFinding) -> VerificationPlan:
-        route = _route_from_files(finding.files)
+        route = _route_from_finding(finding)
+        method = _harness_method(_finding_harness_plan(finding)) or "GET"
         return VerificationPlan(
             finding_id=finding.id,
             plugin=self.name,
-            objective="Probe an HTTP/API route for the authorization or validation issue described by the finding.",
+            objective=(
+                "Probe an HTTP/API route with anonymous and profile-declared personas for the "
+                "authorization or validation issue described by the finding."
+            ),
             preconditions=[
                 "Runtime profile can start the application.",
                 "Runtime profile provides safe test personas or tokens.",
                 "Any third-party side effects are mocked locally.",
             ],
-            probe={"route": route, "method": "GET"},
+            probe={"route": route, "method": method, "personas": sorted(self.profile.personas)},
             oracle={
-                "confirmed_runtime": "Unsafe status/body/side effect observed.",
-                "not_reproduced": "Route rejected the unsafe request.",
+                "confirmed_runtime": "Unauthorized or low-privilege persona receives a success response.",
+                "not_reproduced": "Route rejects unauthorized personas with 401/403/404.",
             },
         )
 
@@ -1138,6 +1189,22 @@ class HttpApiVerifier:
                     "Pass --execute-app with a safe runtime profile to enable this probe family.",
                 ],
                 error="app execution not enabled",
+                plan=plan.to_dict(),
+            )
+            write_runtime_json(finding_dir / "verdict.json", verdict)
+            return verdict
+
+        if not self.profile.verification.get("preflight", {}).get("ready"):
+            verdict = RuntimeVerdict(
+                finding_id=finding.id,
+                title=finding.title,
+                plugin=self.name,
+                status=RUNTIME_BLOCKED,
+                confidence="low",
+                evidence=[
+                    "runtime environment preflight failed; see verify/RUNTIME-SETUP.md",
+                ],
+                error="runtime environment preflight failed",
                 plan=plan.to_dict(),
             )
             write_runtime_json(finding_dir / "verdict.json", verdict)
@@ -1176,7 +1243,7 @@ class HttpApiVerifier:
             write_runtime_json(finding_dir / "verdict.json", verdict)
             return verdict
 
-        route = plan.probe.get("route")
+        route = str(plan.probe.get("route") or "")
         if not route:
             verdict = RuntimeVerdict(
                 finding_id=finding.id,
@@ -1196,22 +1263,9 @@ class HttpApiVerifier:
                 app.start()
                 if not app.wait_healthcheck(timeout=60):
                     raise RuntimeError("healthcheck did not become ready")
-                url = self.profile.healthcheck_url.rstrip("/") + route
-                with urllib.request.urlopen(url, timeout=10) as resp:
-                    body = resp.read(4096).decode("utf-8", errors="replace")
-                verdict = RuntimeVerdict(
-                    finding_id=finding.id,
-                    title=finding.title,
-                    plugin=self.name,
-                    status=RUNTIME_INCONCLUSIVE,
-                    confidence="low",
-                    evidence=[
-                        f"Route {route} responded with HTTP {resp.status}.",
-                        "No category-specific HTTP oracle is implemented for this finding yet.",
-                        body[:500],
-                    ],
-                    plan=plan.to_dict(),
-                )
+                matrix = self._run_matrix(route, str(plan.probe["method"]))
+                write_runtime_json(finding_dir / "http-matrix.json", matrix)
+                verdict = self._verdict_from_matrix(finding, plan, matrix)
         except Exception as e:
             verdict = RuntimeVerdict(
                 finding_id=finding.id,
@@ -1226,6 +1280,80 @@ class HttpApiVerifier:
         verdict.timings["http_api"] = time.time() - start
         write_runtime_json(finding_dir / "verdict.json", verdict)
         return verdict
+
+    def _run_matrix(self, route: str, method: str) -> dict[str, Any]:
+        url = _join_url(str(self.profile.healthcheck_url), route)
+        personas = [{"name": "anonymous", "headers": {}}]
+        for name, config in sorted(self.profile.personas.items()):
+            headers = _persona_headers(config)
+            personas.append({"name": name, "headers": headers})
+        results = [
+            _http_probe(
+                url,
+                method=method,
+                persona=str(persona["name"]),
+                headers=dict(persona["headers"]),
+            )
+            for persona in personas
+        ]
+        return {"route": route, "url": url, "method": method, "results": results}
+
+    def _verdict_from_matrix(
+        self,
+        finding: RuntimeFinding,
+        plan: VerificationPlan,
+        matrix: dict[str, Any],
+    ) -> RuntimeVerdict:
+        results = matrix["results"]
+        anonymous = next((item for item in results if item["persona"] == "anonymous"), None)
+        successful = [item for item in results if _http_success(int(item["status"]))]
+        rejected = [item for item in results if int(item["status"]) in {401, 403, 404}]
+        evidence = [
+            f"Probed {matrix['method']} {matrix['route']} as {len(results)} persona(s).",
+            "HTTP matrix: " + ", ".join(f"{item['persona']}={item['status']}" for item in results),
+            f"Captured detailed matrix artifact with URL {matrix['url']}.",
+        ]
+        if anonymous and _http_success(int(anonymous["status"])) and _auth_finding(finding):
+            return RuntimeVerdict(
+                finding_id=finding.id,
+                title=finding.title,
+                plugin=self.name,
+                status=RUNTIME_CONFIRMED,
+                confidence="medium",
+                evidence=evidence
+                + [
+                    "Anonymous access succeeded for an auth/authorization finding, "
+                    "which is a direct missing-auth runtime signal.",
+                ],
+                artifacts={"http_matrix": "http-matrix.json"},
+                plan=plan.to_dict(),
+            )
+        if rejected and len(rejected) == len(results):
+            return RuntimeVerdict(
+                finding_id=finding.id,
+                title=finding.title,
+                plugin=self.name,
+                status=RUNTIME_NOT_REPRODUCED,
+                confidence="medium",
+                evidence=evidence
+                + ["All configured personas were rejected with 401/403/404 responses."],
+                artifacts={"http_matrix": "http-matrix.json"},
+                plan=plan.to_dict(),
+            )
+        return RuntimeVerdict(
+            finding_id=finding.id,
+            title=finding.title,
+            plugin=self.name,
+            status=RUNTIME_INCONCLUSIVE,
+            confidence="low",
+            evidence=evidence
+            + [
+                f"{len(successful)} persona(s) received success responses, but no "
+                "category-specific HTTP oracle could prove unsafe impact.",
+            ],
+            artifacts={"http_matrix": "http-matrix.json"},
+            plan=plan.to_dict(),
+        )
 
 
 def _policy_exists(
@@ -1269,6 +1397,194 @@ def _route_from_files(files: list[str]) -> str | None:
             )
             return route.replace("[", ":").replace("]", "")
     return None
+
+
+def _route_from_finding(finding: RuntimeFinding) -> str | None:
+    harness_plan = _finding_harness_plan(finding)
+    for key in ("route", "endpoint", "path", "entrypoint", "url"):
+        value = harness_plan.get(key)
+        if isinstance(value, str) and value.strip():
+            return _path_from_route_or_url(value)
+    return _route_from_files(finding.files)
+
+
+def _path_from_route_or_url(value: str) -> str:
+    value = value.strip()
+    if value.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlparse(value)
+        path = parsed.path or "/"
+        return path + (f"?{parsed.query}" if parsed.query else "")
+    if value.startswith("/"):
+        return value
+    return "/" + value
+
+
+def _finding_harness_plan(finding: RuntimeFinding) -> dict[str, Any]:
+    plan = dict(finding.recommended_verification or {})
+    if not plan:
+        return {}
+    return plan
+
+
+def _harness_method(harness_plan: dict[str, Any]) -> str | None:
+    method = harness_plan.get("method") or harness_plan.get("http_method")
+    if not method and isinstance(harness_plan.get("request"), dict):
+        method = harness_plan["request"].get("method")
+    if not method:
+        return None
+    method = str(method).strip().upper()
+    return method if re.fullmatch(r"[A-Z]{3,10}", method) else None
+
+
+def _join_url(base: str, route: str) -> str:
+    base = base.rstrip("/") + "/"
+    return urllib.parse.urljoin(base, route.lstrip("/"))
+
+
+def _persona_headers(config: Any) -> dict[str, str]:
+    if not isinstance(config, dict):
+        return {}
+    headers: dict[str, str] = {}
+    auth_env = config.get("auth_header_env")
+    if auth_env:
+        value = os.environ.get(str(auth_env), "")
+        if value:
+            headers["Authorization"] = value
+    bearer_env = config.get("bearer_token_env")
+    if bearer_env:
+        value = os.environ.get(str(bearer_env), "")
+        if value:
+            headers["Authorization"] = f"Bearer {value}"
+    header_env = config.get("headers")
+    if isinstance(header_env, dict):
+        for key, value in header_env.items():
+            resolved = _resolve_header_value(value)
+            if resolved:
+                headers[str(key)] = resolved
+    return headers
+
+
+def _resolve_header_value(value: Any) -> str:
+    if isinstance(value, str) and value.startswith("env:"):
+        return os.environ.get(value[4:], "")
+    if isinstance(value, str) and value.startswith("$"):
+        return os.environ.get(value.removeprefix("${").removesuffix("}").removeprefix("$"), "")
+    return str(value) if value else ""
+
+
+def _http_probe(
+    url: str,
+    *,
+    method: str,
+    persona: str,
+    headers: dict[str, str],
+) -> dict[str, Any]:
+    safe_headers = {key: _redacted_header_value(key, value) for key, value in headers.items()}
+    request = urllib.request.Request(url, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=10) as resp:
+            body = resp.read(4096).decode("utf-8", errors="replace")
+            return {
+                "persona": persona,
+                "status": resp.status,
+                "headers": safe_headers,
+                "body_excerpt": body[:500],
+                "error": None,
+            }
+    except urllib.error.HTTPError as e:
+        body = e.read(4096).decode("utf-8", errors="replace")
+        return {
+            "persona": persona,
+            "status": e.code,
+            "headers": safe_headers,
+            "body_excerpt": body[:500],
+            "error": None,
+        }
+    except Exception as e:
+        return {
+            "persona": persona,
+            "status": 0,
+            "headers": safe_headers,
+            "body_excerpt": "",
+            "error": f"{type(e).__name__}: {e}",
+        }
+
+
+def _redacted_header_value(key: str, value: str) -> str:
+    if key.lower() in {"authorization", "cookie", "x-api-key"} and value:
+        return "<redacted>"
+    return value
+
+
+def _http_success(status: int) -> bool:
+    return 200 <= status < 400
+
+
+def _auth_finding(finding: RuntimeFinding) -> bool:
+    text = " ".join(
+        [
+            finding.title,
+            finding.category,
+            finding.exploit_scenario,
+            *finding.evidence,
+        ]
+    ).lower()
+    return any(word in text for word in ("auth", "authorization", "permission", "scope"))
+
+
+def _write_harness_artifacts(
+    finding_dir: Path, finding: RuntimeFinding, harness_plan: dict[str, Any]
+) -> None:
+    write_runtime_json(finding_dir / "harness-plan.json", harness_plan)
+    replay = _harness_replay_script(finding, harness_plan)
+    (finding_dir / "replay.sh").write_text(replay, encoding="utf-8")
+    write_runtime_json(
+        finding_dir / "coverage.json",
+        {
+            "finding_id": finding.id,
+            "harness_plan": bool(harness_plan),
+            "entrypoint": harness_plan.get("entrypoint")
+            or harness_plan.get("route")
+            or harness_plan.get("endpoint"),
+            "expected_vulnerable_signal": harness_plan.get("expected_vulnerable_signal"),
+            "expected_safe_signal": harness_plan.get("expected_safe_signal"),
+            "artifacts_to_capture": harness_plan.get("artifacts_to_capture") or [],
+        },
+    )
+
+
+def _attach_harness_artifacts(verdict: RuntimeVerdict) -> None:
+    verdict.artifacts.setdefault("harness_plan", "harness-plan.json")
+    verdict.artifacts.setdefault("replay_script", "replay.sh")
+    verdict.artifacts.setdefault("coverage", "coverage.json")
+
+
+def _harness_replay_script(finding: RuntimeFinding, harness_plan: dict[str, Any]) -> str:
+    method = _harness_method(harness_plan) or "GET"
+    route = _path_from_route_or_url(
+        str(
+            harness_plan.get("route")
+            or harness_plan.get("endpoint")
+            or harness_plan.get("entrypoint")
+            or "/"
+        )
+    )
+    payloads = harness_plan.get("payloads") or []
+    payload_note = json.dumps(payloads, indent=2) if payloads else "[]"
+    return f"""#!/bin/sh
+set -eu
+
+# Generated by PITHOS for replaying finding {finding.id}: {finding.title}
+# Review profile personas, mocks, and seed data before running outside PITHOS.
+
+BASE_URL="${{PITHOS_BASE_URL:-http://127.0.0.1:3000}}"
+echo "Replay {method} $BASE_URL{route}"
+echo 'Payload ideas:'
+cat <<'JSON'
+{payload_note}
+JSON
+curl -i -X {method} "$BASE_URL{route}"
+"""
 
 
 def _local_pi_env(
@@ -1558,6 +1874,27 @@ Required workflow:
 """
 
 
+def _live_agent_harness_prompt(finding: RuntimeFinding) -> str:
+    harness_plan = _finding_harness_plan(finding)
+    if not harness_plan:
+        return ""
+    return f"""\
+## Structured Exploit Harness Plan
+
+PITHOS static research produced a replay plan for this finding. Treat it as the primary runtime
+workflow unless live evidence falsifies a precondition. Reproduce the steps in the disposable
+workspace, capture the requested artifacts, and write any proof-of-concept helpers under
+`/work/artifacts`.
+
+<harness_plan_json>
+{json.dumps(harness_plan, indent=2)}
+</harness_plan_json>
+
+Your verdict evidence must explain which plan steps were attempted, which expected vulnerable or
+safe signal appeared, and where the replay artifacts were written.
+"""
+
+
 def _daytona_computer_use_policy(result) -> list[str]:
     for msg in getattr(result, "messages", []) or []:
         if msg.get("role") != "assistant":
@@ -1746,6 +2083,7 @@ def _live_agent_prompt(profile: AppRuntimeProfile, finding: RuntimeFinding) -> s
 Verify this PITHOS finding against the live project mounted at /work/repo.
 
 {_live_agent_daytona_prompt(profile)}
+{_live_agent_harness_prompt(finding)}
 Finding:
 {json.dumps(finding.to_dict(), indent=2)}
 

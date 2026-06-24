@@ -16,7 +16,7 @@ def test_generate_runtime_template_uses_explicit_env_names_only(tmp_path):
         json.dumps(
             {
                 "packageManager": "pnpm@11.4.0",
-                "scripts": {"dev": "next dev", "build": "next build"},
+                "scripts": {"dev": "next dev", "build": "next build", "seed": "tsx seed.ts"},
                 "dependencies": {"stripe": "latest", "@supabase/supabase-js": "latest"},
             }
         )
@@ -46,6 +46,9 @@ SUPABASE_SERVICE_ROLE_KEY=example
     assert "REAL_SECRET" not in template.content
     assert ".env.local detected but intentionally ignored" in "\n".join(template.warnings)
     assert data["mocks"]["stripe"] is True
+    assert data["seed"] == "pnpm run seed"
+    assert data["verification"]["coverage"]["record_unverified_surfaces"] is True
+    assert data["verification"]["harness"]["write_replay_artifacts"] is True
 
 
 def test_generate_runtime_template_imports_cursor_environment(tmp_path):
@@ -71,6 +74,7 @@ def test_generate_runtime_template_imports_cursor_environment(tmp_path):
     assert data["environment"]["healthcheck"] == "http://127.0.0.1:4000/"
     assert data["environment"]["sandbox"] == "docker"
     assert data["environment"]["build"]["dockerfile"] == "Dockerfile"
+    assert data["verification"]["harness"]["prefer_persona_matrix"] is True
 
 
 def test_generate_runtime_template_includes_ci_and_source_env_names(tmp_path):

@@ -35,6 +35,7 @@ class RuntimeFinding:
     recommendation: str = ""
     assumptions: list[str] = field(default_factory=list)
     static_verdict: str | None = None
+    recommended_verification: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "RuntimeFinding":
@@ -50,6 +51,7 @@ class RuntimeFinding:
             recommendation=str(d.get("recommendation") or d.get("recommended_next_step") or ""),
             assumptions=_string_list(d.get("assumptions")),
             static_verdict=d.get("verdict"),
+            recommended_verification=_verification_plan_dict(d),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -133,3 +135,16 @@ def _string_list(value: Any) -> list[str]:
     if isinstance(value, list):
         return [str(v) for v in value]
     return [str(value)]
+
+
+def _verification_plan_dict(d: dict[str, Any]) -> dict[str, Any]:
+    value = (
+        d.get("recommended_verification") or d.get("harness_plan") or d.get("runtime_harness") or {}
+    )
+    if isinstance(value, dict):
+        return {str(k): v for k, v in value.items()}
+    if isinstance(value, list):
+        return {"steps": value}
+    if isinstance(value, str) and value.strip():
+        return {"notes": value.strip()}
+    return {}

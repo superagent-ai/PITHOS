@@ -179,3 +179,50 @@ bundled skill tells live agents to avoid killing Daytona processes, running
 Daytona binaries, using raw VNC/X11 tools, calling Computer Use
 stop/start/restart endpoints, or continuing after the Toolbox API reports
 `connection is shut down`.
+
+## Offensive Runtime Verification
+
+Live offensive verification uses the existing `--execute-app` runtime path. It
+does not add separate CLI flags. PITHOS can consume structured
+`recommended_verification` objects produced by static autoresearch findings and
+chains. A plan can describe:
+
+- persona or role to use,
+- setup and seed prerequisites,
+- endpoint, route, command, webhook, browser path, or worker trigger,
+- payload ideas,
+- expected vulnerable and safe signals,
+- artifacts to capture,
+- blockers such as missing env vars, mocks, services, or personas.
+
+When a finding has a route or endpoint, PITHOS can run a persona-aware HTTP
+matrix probe against the configured runtime. It tries anonymous access and every
+profile-declared persona, records `verify/<finding-id>/http-matrix.json`, and
+uses conservative oracles for obvious missing-auth and protected-route results.
+
+When a finding includes a structured replay plan, PITHOS routes it through the
+live-agent or profile `verification.agent_command` flow and writes additive
+artifacts under `verify/<finding-id>/`:
+
+- `harness-plan.json`
+- `coverage.json`
+- `replay.sh`
+- live-agent transcript or `agent-command.json`, depending on the verifier path
+
+Generated profiles include optional guidance fields:
+
+```yaml
+seed: pnpm run seed
+verification:
+  execute_app: true
+  coverage:
+    record_unverified_surfaces: true
+    capture_request_response_artifacts: true
+  harness:
+    write_replay_artifacts: true
+    prefer_persona_matrix: true
+```
+
+These fields are advisory profile data, not new command-line options. Secrets
+still come from the process environment, CI secret store, or Cursor-style
+environment secrets; do not put secret values in `.pithos/runtime.yaml`.

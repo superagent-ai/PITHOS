@@ -201,6 +201,59 @@ def test_autoresearch_prompts_bound_large_json_payloads():
     assert "truncated" in repair_prompt
 
 
+def test_exploit_chain_prompt_requests_structured_harness_plan():
+    prompt = repo_runner._exploit_chains_prompt(
+        "# Threat Model",
+        [_github_advisory_finding()],
+        [],
+        [],
+    )
+
+    assert "recommended_verification: structured object" in prompt
+    assert "expected_vulnerable_signal" in prompt
+    assert "artifacts_to_capture" in prompt
+    assert "copy the relevant structured" in prompt
+
+
+def test_autoresearch_coverage_accounts_for_targets_and_harnesses():
+    coverage = repo_runner._autoresearch_coverage(
+        {
+            "research_targets": [
+                {"path_or_symbol": "admin_action", "reason": "admin surface"},
+                {"path_or_symbol": "billing_webhook", "reason": "payment surface"},
+            ],
+            "architecture_edges": [
+                {"source": "app.ts", "target": "admin_action", "evidence_files": ["app.ts"]}
+            ],
+            "negative_space": [{"objective": "worker queue not inspected"}],
+        },
+        {
+            "execution_paths": [{"id": "E001", "steps": [{"module": "app.ts"}]}],
+            "invariant_attempts": [
+                {
+                    "status": "supported",
+                    "execution_path_id": "E001",
+                    "inspected_files": ["app.ts"],
+                }
+            ],
+            "attempts": [],
+            "exploit_chains": [
+                {
+                    "id": "C001",
+                    "recommended_verification": {"entrypoint": "/api/admin"},
+                }
+            ],
+        },
+        [_github_advisory_finding()],
+    )
+
+    assert coverage["research_targets"]["covered"] == 1
+    assert coverage["research_targets"]["uncovered"] == 1
+    assert coverage["architecture_edges"]["covered"] == 1
+    assert coverage["harness_plans"]["total"] == 1
+    assert coverage["invariant_attempt_statuses"]["supported"] == 1
+
+
 def test_scan_prompt_targets_broad_candidate_coverage():
     prompt = repo_runner._scan_prompt("# Threat Model", 12, "No advisories.")
 
@@ -665,6 +718,9 @@ def test_run_repo_static_writes_artifacts_without_touching_repo(tmp_path, monkey
     )
     assert summary["autoresearch"]["counts"]["chain_candidates"] >= 1
     assert summary["autoresearch"]["counts"]["research_findings"] == 1
+    assert summary["autoresearch"]["coverage"]["research_targets"]["total"] == 1
+    assert summary["autoresearch"]["coverage"]["research_targets"]["covered"] == 1
+    assert "coverage" in summary["autoresearch"]
     assert summary["errors"] == []
     events = [json.loads(line) for line in stream.getvalue().splitlines()]
     artifacts = [event for event in events if event["type"] == "artifact_written"]

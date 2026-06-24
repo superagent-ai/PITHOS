@@ -216,6 +216,7 @@ def run_verify_repo(
         "profile": profile.to_dict(),
         "environment": preflight,
         "counts": _counts(verdicts),
+        "coverage": _runtime_coverage(verdicts),
         "elapsed_s": elapsed,
         "verdicts": [v.to_dict() for v in verdicts],
     }
@@ -440,8 +441,12 @@ def _emit_existing_runtime_artifacts(
         "plan.json": "runtime_plan",
         "probe.json": "runtime_probe",
         "agent-command.json": "runtime_agent_command",
+        "coverage.json": "runtime_coverage",
+        "harness-plan.json": "runtime_harness_plan",
+        "http-matrix.json": "runtime_http_matrix",
         "live-agent-transcript.jsonl": "runtime_live_agent_transcript",
         "live-agent-output.txt": "runtime_live_agent_output",
+        "replay.sh": "runtime_replay_script",
         "verdict.json": "runtime_verdict",
         "VERDICT.md": "runtime_verdict_markdown",
     }
@@ -521,6 +526,21 @@ def _counts(verdicts: list[RuntimeVerdict]) -> dict[str, int]:
     for v in verdicts:
         out[v.status] = out.get(v.status, 0) + 1
     return out
+
+
+def _runtime_coverage(verdicts: list[RuntimeVerdict]) -> dict[str, Any]:
+    artifact_counts: dict[str, int] = {}
+    for verdict in verdicts:
+        for key in verdict.artifacts:
+            artifact_counts[key] = artifact_counts.get(key, 0) + 1
+    return {
+        "total_findings": len(verdicts),
+        "with_runtime_evidence": sum(
+            1 for verdict in verdicts if verdict.status in {"confirmed_runtime", "not_reproduced"}
+        ),
+        "with_artifacts": sum(1 for verdict in verdicts if verdict.artifacts),
+        "artifact_counts": artifact_counts,
+    }
 
 
 def _summary_status(verdicts: list[RuntimeVerdict], *, execute_app: bool) -> str:
