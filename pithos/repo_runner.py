@@ -402,6 +402,198 @@ def _research_context_summary(research: dict[str, Any]) -> str:
     return text[:RESEARCH_CONTEXT_CHAR_LIMIT] + "\n... truncated ..."
 
 
+def _autoresearch_coverage(
+    research_seeds: dict[str, Any],
+    research: dict[str, Any],
+    findings: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Summarize which static research targets received evidence-backed attention."""
+    observed = _coverage_observed_terms(research, findings)
+    targets = _coverage_items(research_seeds.get("research_targets", []), observed, kind="target")
+    edges = _coverage_items(research_seeds.get("architecture_edges", []), observed, kind="edge")
+    negative_space = _coverage_items(
+        research_seeds.get("negative_space", []),
+        observed,
+        kind="negative_space",
+    )
+    invariant_statuses = _status_counts(research.get("invariant_attempts", []))
+    attempts = research.get("attempts", [])
+    blocked_attempts = [
+        _item_label(item)
+        for item in attempts
+        if isinstance(item, dict) and str(item.get("status") or "").lower() == "blocked"
+    ][:8]
+    harness_plans = [
+        chain
+        for chain in research.get("exploit_chains", [])
+        if isinstance(chain, dict) and _harness_plan_from_item(chain)
+    ]
+    return {
+        "research_targets": _coverage_counts(targets),
+        "architecture_edges": _coverage_counts(edges),
+        "negative_space": _coverage_counts(negative_space, covered_label="addressed"),
+        "invariant_attempt_statuses": invariant_statuses,
+        "execution_paths": {
+            "total": len(research.get("execution_paths", [])),
+            "attempted": len(
+                {
+                    str(item.get("execution_path_id"))
+                    for item in research.get("invariant_attempts", [])
+                    if isinstance(item, dict) and item.get("execution_path_id")
+                }
+            ),
+        },
+        "research_attempts": {
+            "total": len(attempts),
+            "blocked": len(blocked_attempts),
+            "blocked_examples": blocked_attempts,
+        },
+        "harness_plans": {
+            "total": len(harness_plans),
+            "chain_ids": [
+                str(item.get("id"))
+                for item in harness_plans[:8]
+                if isinstance(item, dict) and item.get("id")
+            ],
+        },
+        "uncovered_examples": {
+            "research_targets": _uncovered_labels(targets),
+            "architecture_edges": _uncovered_labels(edges),
+            "negative_space": _uncovered_labels(negative_space),
+        },
+    }
+
+
+def _coverage_observed_terms(research: dict[str, Any], findings: list[dict[str, Any]]) -> set[str]:
+    values: list[Any] = [findings]
+    for key in (
+        "invariants",
+        "execution_paths",
+        "invariant_attempts",
+        "hypotheses",
+        "attempts",
+        "exploit_primitives",
+        "chain_candidates",
+        "daisy_chains",
+        "exploit_chains",
+        "research_findings",
+    ):
+        values.append(research.get(key, []))
+    return _coverage_terms(values)
+
+
+def _coverage_items(items: Any, observed: set[str], *, kind: str) -> list[dict[str, Any]]:
+    if not isinstance(items, list):
+        return []
+    covered: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            item = {"value": item}
+        terms = _coverage_terms(item)
+        label = _item_label(item, kind=kind)
+        covered.append(
+            {
+                "label": label,
+                "covered": _terms_overlap(terms, observed),
+                "evidence_terms": sorted(term for term in terms if _term_seen(term, observed))[:8],
+            }
+        )
+    return covered
+
+
+def _coverage_counts(
+    items: list[dict[str, Any]], *, covered_label: str = "covered"
+) -> dict[str, Any]:
+    covered = [item for item in items if item["covered"]]
+    return {
+        "total": len(items),
+        covered_label: len(covered),
+        "uncovered": len(items) - len(covered),
+    }
+
+
+def _uncovered_labels(items: list[dict[str, Any]], *, limit: int = 8) -> list[str]:
+    return [str(item["label"]) for item in items if not item["covered"]][:limit]
+
+
+def _status_counts(items: Any) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    if not isinstance(items, list):
+        return counts
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "unknown").lower()
+        counts[status] = counts.get(status, 0) + 1
+    return counts
+
+
+def _harness_plan_from_item(item: dict[str, Any]) -> Any:
+    for key in ("recommended_verification", "harness_plan", "runtime_harness"):
+        value = item.get(key)
+        if value:
+            return value
+    return None
+
+
+def _item_label(item: dict[str, Any], *, kind: str = "item") -> str:
+    if kind == "edge":
+        source = item.get("source") or item.get("from") or item.get("entrypoint")
+        target = item.get("target") or item.get("to") or item.get("sink")
+        if source or target:
+            return f"{source or '?'} -> {target or '?'}"
+    for key in (
+        "path_or_symbol",
+        "objective",
+        "title",
+        "statement",
+        "id",
+        "topic",
+        "name",
+        "value",
+    ):
+        if item.get(key):
+            return str(item[key])
+    return kind
+
+
+def _coverage_terms(value: Any) -> set[str]:
+    terms: set[str] = set()
+    if value is None:
+        return terms
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text:
+            terms.add(text)
+            terms.update(token for token in re.split(r"[^a-z0-9_./:-]+", text) if len(token) >= 3)
+        return terms
+    if isinstance(value, list):
+        for item in value:
+            terms.update(_coverage_terms(item))
+        return terms
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if str(key) in {"errors", "summary"}:
+                continue
+            terms.update(_coverage_terms(item))
+        return terms
+    return _coverage_terms(str(value))
+
+
+def _terms_overlap(terms: set[str], observed: set[str]) -> bool:
+    return any(_term_seen(term, observed) for term in terms)
+
+
+def _term_seen(term: str, observed: set[str]) -> bool:
+    if not term or len(term) < 3:
+        return False
+    if term in observed:
+        return True
+    if len(term) < 6:
+        return False
+    return any(term in seen or seen in term for seen in observed if len(seen) >= 6)
+
+
 def _empty_research_seeds(errors: list[str] | None = None) -> dict[str, Any]:
     seeds: dict[str, Any] = {key: [] for key in _RESEARCH_SEEDS_REQUIRED_LISTS}
     if errors:
@@ -1832,7 +2024,8 @@ For each exploit chain, include:
 - exploitability
 - impact
 - confidence: high|medium|low
-- recommended_verification
+- recommended_verification: structured object with persona, setup, entrypoint, payloads,
+  expected_vulnerable_signal, expected_safe_signal, artifacts_to_capture, and blockers
 
 ## Output Contract
 
@@ -1844,6 +2037,9 @@ Return only:
 <research_findings_json>
 [ ... JSON array of PITHOS findings, each including github_advisory ... ]
 </research_findings_json>
+
+If a chain produces a new or stronger finding, copy the relevant structured
+`recommended_verification` object onto that finding so runtime verification can replay it.
 
 {_GITHUB_ADVISORY_SCHEMA}
 """
@@ -1922,6 +2118,7 @@ Preserve these fields from the candidate finding whenever present:
 - recommendation
 - assumptions
 - github_advisory
+- recommended_verification
 
 ## Output Contract
 
@@ -3084,6 +3281,7 @@ async def run_repo_static(
 
     status = "completed" if not errors else "completed_with_errors"
     elapsed = time.time() - start
+    autoresearch_coverage = _autoresearch_coverage(research_seeds, research, findings)
     summary = {
         "status": status,
         "repo": repo_meta,
@@ -3123,6 +3321,7 @@ async def run_repo_static(
                 "exploit_chains": len(research["exploit_chains"]),
                 "research_findings": len(research["research_findings"]),
             },
+            "coverage": autoresearch_coverage,
             "errors": research["errors"],
         },
         "counts": {
@@ -3208,6 +3407,7 @@ def env_audit_markdown(audit: dict[str, Any]) -> str:
 
 
 def _run_markdown(summary: dict[str, Any]) -> str:
+    coverage_targets = summary["autoresearch"]["coverage"]["research_targets"]
     return f"""\
 # Autonomous Repo Static Review
 
@@ -3222,6 +3422,7 @@ def _run_markdown(summary: dict[str, Any]) -> str:
 - Dependency advisories: {summary["advisories"]["counts"]["advisories"]} (`{summary["advisories"]["status"]}`)
 - Autoresearch chains: {summary["autoresearch"]["counts"]["exploit_chains"]}
 - Daisy chains: {summary["autoresearch"]["counts"]["daisy_chains"]}
+- Research target coverage: {coverage_targets["covered"]} / {coverage_targets["total"]}
 - Candidate findings: {summary["counts"]["candidate_findings"]}
 - Triaged findings: {summary["counts"]["triaged_findings"]}
 - Elapsed: {summary["elapsed_s"]:.1f}s

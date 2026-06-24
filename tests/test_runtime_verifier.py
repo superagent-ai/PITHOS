@@ -3,8 +3,10 @@
 """Unit coverage for general repo runtime verification."""
 
 from io import StringIO
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import sys
+from threading import Thread
 from types import SimpleNamespace
 
 from pithos import runtime_plugins
@@ -19,6 +21,23 @@ from pithos.env_discovery import env_hint_report_from_agent_audit
 from pithos.runtime_artifacts import RuntimeFinding
 from pithos.runtime_profile import AppRuntimeProfile, load_runtime_profile
 from pithos.runtime_verifier import run_runtime_preflight, run_verify_repo
+
+
+def _start_status_server(status: int = 200) -> tuple[ThreadingHTTPServer, str]:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format, *args):  # noqa: A002
+            return None
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    return server, f"http://{host}:{port}/"
 
 
 def test_runtime_profile_infers_next_supabase(tmp_path):
@@ -220,6 +239,60 @@ def test_verify_repo_reports_static_only_when_app_execution_disabled(tmp_path):
     assert summary["counts"]["blocked"] == 1
 
 
+def test_http_api_verifier_confirms_missing_auth_with_persona_matrix(tmp_path):
+    server, healthcheck = _start_status_server(status=200)
+    try:
+        repo = tmp_path / "app"
+        (repo / ".pithos").mkdir(parents=True)
+        (repo / "app" / "api" / "admin").mkdir(parents=True)
+        (repo / "app" / "api" / "admin" / "route.ts").write_text("export function GET() {}\n")
+        (repo / ".pithos" / "runtime.yaml").write_text(
+            f"""
+environment:
+  sandbox: local
+  start: "{sys.executable} -c 'import time; time.sleep(60)'"
+  healthcheck: {healthcheck}
+personas:
+  attacker:
+    headers:
+      X-PITHOS-PersonA: attacker
+verification:
+  execute_app: true
+""",
+            encoding="utf-8",
+        )
+        results = tmp_path / "results" / "app" / "run"
+        results.mkdir(parents=True)
+        (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+        finding = {
+            "id": "F001",
+            "title": "Missing auth on admin route",
+            "category": "authorization bypass",
+            "files": ["app/api/admin/route.ts"],
+        }
+        (results / "VULN-FINDINGS.json").write_text(json.dumps([finding]))
+        (results / "TRIAGE.json").write_text(json.dumps({"findings": [finding]}))
+
+        result = run_verify_repo(
+            triage_path=results,
+            execute_app=True,
+            provider="openai",
+            model="gpt-5.5",
+            sandbox_mode="local",
+        )
+
+        verdict = result.verdicts[0]
+        matrix = json.loads((results / "runtime" / "F001" / "http-matrix.json").read_text())
+        summary = json.loads((results / "runtime" / "runtime-summary.json").read_text())
+        assert verdict.plugin == "http_api"
+        assert verdict.status == "confirmed_runtime"
+        assert matrix["route"] == "/api/admin"
+        assert matrix["results"][0]["persona"] == "anonymous"
+        assert summary["coverage"]["with_artifacts"] == 1
+    finally:
+        server.shutdown()
+
+
 def test_live_verify_writes_setup_guide_for_missing_environment(tmp_path):
     repo = tmp_path / "app"
     repo.mkdir()
@@ -249,6 +322,68 @@ def test_live_verify_writes_setup_guide_for_missing_environment(tmp_path):
     assert summary["environment"]["ready"] is False
     assert summary["counts"]["blocked"] == 1
     assert (results / "runtime" / "RUNTIME-SETUP.md").exists()
+
+
+def test_harness_replay_writes_replay_artifacts(tmp_path):
+    repo = tmp_path / "app"
+    (repo / ".pithos").mkdir(parents=True)
+    (repo / "verify_agent.py").write_text(
+        """
+import json
+import os
+
+with open(os.environ["PITHOS_VERDICT_JSON"], "w", encoding="utf-8") as f:
+    json.dump(
+        {
+            "status": "confirmed_runtime",
+            "confidence": "high",
+            "evidence": ["structured harness replay succeeded"],
+            "artifacts": {"agent_output": "agent-command.json"},
+        },
+        f,
+    )
+""",
+        encoding="utf-8",
+    )
+    (repo / ".pithos" / "runtime.yaml").write_text(
+        f"""
+environment:
+  sandbox: local
+verification:
+  execute_app: true
+  agent_command: "{sys.executable} verify_agent.py"
+""",
+        encoding="utf-8",
+    )
+    results = tmp_path / "results" / "app" / "run"
+    results.mkdir(parents=True)
+    (results / "run-summary.json").write_text(json.dumps({"repo": {"path": str(repo)}}))
+    finding = {
+        "id": "F001",
+        "title": "Chained admin replay",
+        "category": "authorization bypass",
+        "files": ["app/api/admin/route.ts"],
+        "recommended_verification": {
+            "entrypoint": "/api/admin",
+            "method": "GET",
+            "expected_vulnerable_signal": "HTTP 200",
+            "expected_safe_signal": "HTTP 403",
+            "artifacts_to_capture": ["request", "response"],
+        },
+    }
+    (results / "VULN-FINDINGS.json").write_text(json.dumps([finding]))
+    (results / "TRIAGE.json").write_text(json.dumps({"findings": [finding]}))
+
+    result = run_verify_repo(triage_path=results, execute_app=True, sandbox_mode="local")
+
+    verdict = result.verdicts[0]
+    finding_dir = results / "runtime" / "F001"
+    assert verdict.plugin == "harness_replay"
+    assert verdict.status == "confirmed_runtime"
+    assert (finding_dir / "harness-plan.json").exists()
+    assert (finding_dir / "coverage.json").exists()
+    assert "Replay GET" in (finding_dir / "replay.sh").read_text()
+    assert verdict.artifacts["harness_plan"] == "harness-plan.json"
 
 
 def test_runtime_preflight_writes_setup_without_triage(tmp_path):
