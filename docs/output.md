@@ -13,16 +13,42 @@ results/<repo>/<timestamp>/
 - `DEPENDENCY-ADVISORIES.md`: readable companion report for dependency advisories,
   skipped entries, and advisory lookup errors.
 - `THREAT_MODEL.md`: static threat model inferred from source and configuration.
+- `RESEARCH-BRIEF.md`: first-pass map of entry points, trust boundaries, prior art,
+  and research targets.
+- `RESEARCH-SEEDS.json`: machine-readable architecture edges, invariants, prior art,
+  seed hypotheses, research targets, and negative space.
+- `INVARIANTS.json`: security invariants selected for deeper static research.
+- `EXECUTION-PATHS.json`: bounded source-level paths used to reason about invariant
+  breakpoints.
+- `INVARIANT-ATTEMPTS.json`: static evidence for supported, falsified, blocked, or
+  inconclusive invariant attempts.
+- `RESEARCH-HYPOTHESES.json`: exploit-research hypotheses derived from the threat
+  model, seeds, findings, and invariant attempts.
+- `RESEARCH-ATTEMPTS.json`: static follow-up attempts for those hypotheses.
+- `EXPLOIT-PRIMITIVES.json`: concrete attacker capabilities supported by source
+  evidence.
+- `DAISY-PRIMITIVES.json`: bounded primitive shortlist used for chain construction.
+- `CHAIN-CANDIDATES.json`: deterministic primitive-chain candidates.
+- `DAISY-CHAINS.json`: selected daisy-chain attack paths.
+- `EXPLOIT-CHAINS.json`: final exploit-chain records, including optional structured
+  `recommended_verification` harness plans.
+- `RESEARCH-FINDINGS.json`: additional chain-derived findings merged into the final
+  finding set.
 - `VULN-FINDINGS.json`: candidate findings from the static scan stage.
 - `VULN-FINDINGS.md`: readable companion report for candidates.
 - `TRIAGE.json`: final static triage verdicts.
 - `TRIAGE.md`: readable companion report for triage.
 - `run-summary.json`: machine-readable run summary.
+- `RUN.md`: readable run summary.
 
 Dependency advisory lookup runs before the Pi static scan. It uses exact versions
 from supported manifests and lockfiles, queries OSV, and passes a compact summary
 to the scan and triage prompts. Advisory lookup failures are non-fatal and are
 recorded in the advisory artifacts and run summary.
+
+`run-summary.json` includes additive `autoresearch.coverage` metadata for covered
+and uncovered research targets, architecture edges, negative space, blocked
+attempts, execution-path attempts, and structured harness plans.
 
 ## Runtime Verification
 
@@ -36,10 +62,21 @@ recorded in the advisory artifacts and run summary.
 - `verify/<finding-id>/probe.json`: source-oracle or live-agent probe description.
 - `verify/<finding-id>/verdict.json`: verification verdict.
 - `verify/<finding-id>/VERDICT.md`: readable verdict.
+- `verify/<finding-id>/http-matrix.json`: anonymous and persona-aware HTTP/API
+  probe results when a route-shaped finding can be exercised safely.
+- `verify/<finding-id>/harness-plan.json`: structured static replay plan copied
+  from `recommended_verification` when available.
+- `verify/<finding-id>/coverage.json`: runtime replay coverage hints for the
+  finding.
+- `verify/<finding-id>/replay.sh`: generated local replay helper for structured
+  harness plans.
 - `verify/<finding-id>/live-agent-transcript.jsonl`: live verification-agent transcript when
   the Pi agent path is used.
 - `verify/<finding-id>/agent-command.json`: command/setup log when a profile-declared
   `verification.agent_command` is used.
+
+`verify/runtime-summary.json` includes additive runtime coverage metadata for
+findings with runtime evidence and artifact counts.
 
 By default, PITHOS does not execute the target application. Source-oracle and SQL
 checks can still confirm or disprove findings using deterministic inspection.
@@ -62,6 +99,7 @@ environment:
   build:
     dockerfile: Dockerfile
     context: ..
+seed: pnpm run seed
 required_env:
   - PITHOS_ATTACKER_TOKEN
   - PITHOS_VICTIM_TOKEN
@@ -74,6 +112,12 @@ mocks:
   stripe: true
 verification:
   execute_app: true
+  coverage:
+    record_unverified_surfaces: true
+    capture_request_response_artifacts: true
+  harness:
+    write_replay_artifacts: true
+    prefer_persona_matrix: true
 ```
 
 `environment.sandbox` accepts `docker` or `local`. Docker is isolated and remains

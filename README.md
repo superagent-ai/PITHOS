@@ -1,15 +1,36 @@
 # PITHOS
 
-A port of Anthropic's Mythos reference harness for Pi.
+PITHOS is a Python/uv port of Anthropic's Mythos reference harness for Pi. It runs
+authorized repository security research through the `pi` coding agent, combines
+deterministic dependency advisory lookup with static exploit research, and can
+optionally replay findings against a disposable live runtime.
 
 ```text
-dependency advisories -> threat model -> static scan -> triage -> verification
+dependency advisories -> threat model -> static scan -> autoresearch -> triage -> verification
 ```
+
+Static review is read-only. PITHOS does not build, test, start services, run
+migrations, or execute target application code unless live verification is
+explicitly enabled with `--execute-app` and a safe runtime profile.
+
+## Prerequisites
+
+- Python 3.11+
+- `uv`
+- `pi` coding agent access and provider credentials
+- Docker for the default static/runtime sandbox mode
+- Git for local or GitHub repository sources
+
+Optional integrations:
+
+- `GH_TOKEN` or `GITHUB_TOKEN` for private HTTPS GitHub repositories
+- `FIRECRAWL_API_KEY` for public web/advisory context with `--web`
+- Superagent-started Daytona Computer Use for `--computer-use daytona`
 
 ## Install
 
 ```bash
-uv tool install git+ssh://git@github.com/superagent-ai/PITHOS.git
+uv tool install git+https://github.com/superagent-ai/PITHOS.git
 ```
 
 ## Configure
@@ -53,13 +74,37 @@ local` only inside a disposable outer environment such as Daytona, an ephemeral
 CI worker, or a throwaway VM; local mode runs `pi` directly and does not provide
 PITHOS-managed process isolation.
 
+## Static Research
+
+PITHOS static runs are designed to preserve evidence while staying read-only:
+
+- `DEPENDENCY-ADVISORIES.json` / `.md` record exact-version OSV matches.
+- `THREAT_MODEL.md` maps trust boundaries, auth surfaces, data stores, and risky
+  integrations.
+- `RESEARCH-BRIEF.md` and `RESEARCH-SEEDS.json` seed autoresearch with entry
+  points, invariants, prior art, research targets, and negative space.
+- `INVARIANTS.json`, `EXECUTION-PATHS.json`, and
+  `INVARIANT-ATTEMPTS.json` model deeper security properties and supported or
+  blocked evidence paths.
+- `EXPLOIT-PRIMITIVES.json`, `DAISY-CHAINS.json`, and
+  `EXPLOIT-CHAINS.json` capture supported attacker capabilities and possible
+  chains.
+- `run-summary.json` includes additive `autoresearch.coverage` accounting for
+  covered targets, uncovered targets, blocked attempts, and structured harness
+  plans.
+
+Findings may include a structured `recommended_verification` object. This is a
+static replay plan, not execution: it names the persona, setup, entrypoint,
+payload ideas, expected vulnerable/safe signals, artifacts to capture, and
+blockers for later runtime verification.
+
 ## Live Verification
 
 Live verification is opt-in. PITHOS first needs a runtime profile that describes
-how to install/start the target app and which env vars, personas, services, and
-mocks are safe to use. Local live verification defaults to `environment.sandbox:
-docker`, so install/start/healthcheck and profile-declared verifier commands run
-inside a Docker container, not on the host checkout.
+how to install/start/seed the target app and which env vars, personas, services,
+mocks, and replay harnesses are safe to use. Local live verification defaults to
+`environment.sandbox: docker`, so install/start/healthcheck and profile-declared
+verifier commands run inside a Docker container, not on the host checkout.
 
 Generate a starter profile:
 
@@ -69,8 +114,9 @@ pithos runtime init /path/to/repo --dry-run
 ```
 
 The initializer inspects package scripts, lockfiles, `.cursor/environment.json`,
-`.env.example`, Supabase migrations, Dockerfile hints, and common integrations.
-It writes variable names only. It intentionally ignores `.env.local`.
+`.env.example`, Supabase migrations, Dockerfile hints, seed scripts, and common
+integrations. It writes variable names only. It intentionally ignores
+`.env.local`.
 
 Review `.pithos/runtime.yaml`, then export every required variable explicitly:
 
@@ -91,6 +137,16 @@ pithos run /path/to/repo \
   --execute-app \
   --runtime-profile /path/to/repo/.pithos/runtime.yaml
 ```
+
+When live verification is enabled, PITHOS can:
+
+- run deterministic source oracles for supported finding classes,
+- probe route-shaped findings with an anonymous and persona-aware HTTP matrix,
+- replay structured `recommended_verification` harness plans through the live
+  agent or a profile-declared `verification.agent_command`,
+- write per-finding replay artifacts such as `harness-plan.json`,
+  `http-matrix.json`, `coverage.json`, and `replay.sh`,
+- record runtime evidence coverage in `verify/runtime-summary.json`.
 
 When Superagent has already started Daytona Computer Use and enabled recordings for
 the outer sandbox, PITHOS can require the live Pi verification agent to use the
@@ -121,6 +177,41 @@ env vars, personas, mocks, or profile fields. Live verification does not load
 `.env.local` or other env files; secrets must come from the process environment
 or your secret manager.
 
+### Runtime Profile Example
+
+```yaml
+stack:
+  - node
+environment:
+  sandbox: docker
+  install: pnpm install
+  start: pnpm dev --hostname 0.0.0.0
+  healthcheck: http://127.0.0.1:3000/
+seed: pnpm run seed
+env:
+  EXAMPLE_API_KEY: env:EXAMPLE_API_KEY
+required_env:
+  - EXAMPLE_API_KEY
+  - PITHOS_ATTACKER_TOKEN
+  - PITHOS_VICTIM_TOKEN
+personas:
+  attacker:
+    auth_header_env: PITHOS_ATTACKER_TOKEN
+  victim:
+    auth_header_env: PITHOS_VICTIM_TOKEN
+mocks:
+  stripe: true
+verification:
+  execute_app: true
+  coverage:
+    record_unverified_surfaces: true
+    capture_request_response_artifacts: true
+  harness:
+    write_replay_artifacts: true
+    prefer_persona_matrix: true
+  notes: Use mocked external services only.
+```
+
 ## Output
 
 Artifacts are written under `results/<repo>/<timestamp>/`:
@@ -128,12 +219,39 @@ Artifacts are written under `results/<repo>/<timestamp>/`:
 - `THREAT_MODEL.md`
 - `DEPENDENCY-ADVISORIES.json`
 - `DEPENDENCY-ADVISORIES.md`
+- `RESEARCH-BRIEF.md`
+- `RESEARCH-SEEDS.json`
+- `INVARIANTS.json`
+- `EXECUTION-PATHS.json`
+- `INVARIANT-ATTEMPTS.json`
+- `RESEARCH-HYPOTHESES.json`
+- `RESEARCH-ATTEMPTS.json`
+- `EXPLOIT-PRIMITIVES.json`
+- `DAISY-PRIMITIVES.json`
+- `CHAIN-CANDIDATES.json`
+- `DAISY-CHAINS.json`
+- `EXPLOIT-CHAINS.json`
+- `RESEARCH-FINDINGS.json`
 - `VULN-FINDINGS.json`
+- `VULN-FINDINGS.md`
 - `TRIAGE.json`
+- `TRIAGE.md`
+- `RUN.md`
+- `run-summary.json`
 - `verify/environment-summary.json`
 - `verify/RUNTIME-SETUP.md` when live setup is incomplete
 - `verify/runtime-summary.json`
-- `run-summary.json`
+- `verify/<finding-id>/plan.json`
+- `verify/<finding-id>/probe.json`
+- `verify/<finding-id>/verdict.json`
+- `verify/<finding-id>/VERDICT.md`
+- `verify/<finding-id>/http-matrix.json` for HTTP/API matrix probes
+- `verify/<finding-id>/harness-plan.json`, `coverage.json`, and `replay.sh`
+  when structured harness replay is available
+- `verify/<finding-id>/live-agent-transcript.jsonl` when the Pi live-agent path
+  is used
+- `verify/<finding-id>/agent-command.json` when `verification.agent_command` is
+  used
 
 Each `VULN-FINDINGS.json` finding includes a `github_advisory` object shaped as
 a GitHub repository security advisory draft, with `summary`, `description`,
