@@ -1093,38 +1093,6 @@ def _stage_id(progress_prefix: str) -> str:
     return progress_prefix.strip().removeprefix("[").removesuffix("]")
 
 
-def _hexstrike_prompt_block() -> str:
-    return """\
-## HexStrike MCP
-
-HexStrike AI MCP is available in this Daytona sandbox. The runner starts HexStrike before PITHOS,
-health-checks it at `http://127.0.0.1:8888/health`, and installs/configures the MCP adapter. Use it
-only for authorized analysis of the mounted target repository and local/sandbox resources.
-
-Required HexStrike behavior:
-
-- For reconnaissance, scan, and triage stages, actively use the `hexstrike-ai` MCP server when Pi
-  exposes it. Do not treat HexStrike as optional background context.
-- Use HexStrike for attack-surface mapping, security-tool-assisted validation, safe in-scope checks,
-  and evidence collection for exploitability, impact, and remediation.
-- If Pi does not expose a `hexstrike-ai` MCP server or tool calls fail, explicitly record that
-  HexStrike was unavailable and continue with available built-in static-inspection tools.
-
-How to use it:
-
-1. First check for and use the already-configured `hexstrike-ai` MCP server if Pi exposes it.
-2. Do not start, reinstall, or reconfigure HexStrike during normal verification.
-3. If diagnosing a missing connection, first check the existing local server:
-   `curl -fsS http://127.0.0.1:8888/health`
-4. Do not start the target application, databases, migrations, public-network scanners, or additional
-   Daytona/HexStrike sandboxes.
-5. Keep all activity scoped to the target repo, loopback services, approved local artifacts, and
-   sandbox resources. Do not scan or attack public third-party systems.
-6. Record which HexStrike tool or workflow was used and include command/output evidence in the
-   requested artifact.
-"""
-
-
 def _stage_system_prompt(*, allow_web: bool = False) -> str:
     web_policy = (
         "- Web search is available. Use it only for public dependency, CVE, "
@@ -1191,8 +1159,6 @@ The current date is Tuesday, June 09, 2026.
 - Use only static inspection. If evidence is missing, record an assumption or mark the result inconclusive.
 - Prefer concrete file/function evidence over broad claims.
 {web_policy}
-
-{_hexstrike_prompt_block()}
 - Output the requested XML-tagged artifacts exactly.
 """
 

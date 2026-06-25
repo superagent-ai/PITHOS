@@ -528,18 +528,13 @@ def test_autoresearch_records_missing_chain_findings_artifact(tmp_path, monkeypa
     assert json.loads((tmp_path / "results" / "RESEARCH-FINDINGS.json").read_text()) == []
 
 
-def test_stage_system_prompt_includes_hexstrike_instructions():
+def test_stage_system_prompt_omits_hexstrike_instructions():
     prompt = repo_runner._stage_system_prompt()
 
-    assert "## HexStrike MCP" in prompt
-    assert "runner starts HexStrike before PITHOS" in prompt
-    assert "actively use the `hexstrike-ai` MCP server" in prompt
-    assert "Do not treat HexStrike as optional background context" in prompt
-    assert "HexStrike was unavailable" in prompt
-    assert "http://127.0.0.1:8888/health" in prompt
-    assert "Do not start, reinstall, or reconfigure HexStrike" in prompt
-    assert "additional" in prompt
-    assert "Daytona/HexStrike sandboxes" in prompt
+    assert "HexStrike" not in prompt
+    assert "hexstrike-ai" not in prompt
+    assert "8888" not in prompt
+    assert "Output the requested XML-tagged artifacts exactly." in prompt
 
 
 def test_run_repo_env_audit_writes_artifacts(tmp_path, monkeypatch):
